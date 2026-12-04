@@ -1,14 +1,14 @@
 # xmip-core-transport-kafka
 
-Kafka transport: one record is one Stream, the topic, partition and offset beside it; a Location produces or fetches on from its cursor through a broker, or accepts clients directly; TLS with a client certificate, and SASL PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512, both sides. Message format 2. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+Kafka transport: one record is one Stream, the topic, partition and offset beside it; a Location produces or fetches on from its cursor through a broker, or accepts clients directly; TLS with a client certificate, and SASL PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512, both sides. Message format 2. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 ## Security
 
 Every connection to a broker is secured as its Location's settings say (`security::Security`), Kafka's four security protocols chosen by two of them: `tls` (PLAINTEXT or SSL) and `sasl` (SASL_PLAINTEXT or SASL_SSL). Built 2026-12-04 (ADR-0033, amendment 2026-12-04; open problems 277 and 278).
 
-- **TLS is Xmip's own** ([xmip-core-library-tls](https://github.com/IlleNilsson/xmip-core-library-tls), the `tls` feature): the hybrid key exchange X25519MLKEM768 first, the broker's certificate checked against the system's trust store for its host or `tls_name`, no session resumed. Where the identity handed holds a certificate — a Party's `mutual-tls` identity, or Xmip's own — it is read as each connection is made and presented when the broker asks (`tls::ClientSettings::presenting`). Without the feature, `tls = true` is refused in words.
+- **TLS is Xmip's own** ([xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), the `tls` feature): the hybrid key exchange X25519MLKEM768 first, the broker's certificate checked against the system's trust store for its host or `tls_name`, no session resumed. Where the identity handed holds a certificate — a Party's `mutual-tls` identity, or Xmip's own — it is read as each connection is made and presented when the broker asks (`tls::ClientSettings::presenting`). Without the feature, `tls = true` is refused in words.
 - **SASL logs in by PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512**: `SaslHandshake` v1, then `SaslAuthenticate` v1 for each message (KIP-43, KIP-152).
-  - What each message says is its mechanism's module: [xmip-core-authenticate-password](https://github.com/IlleNilsson/xmip-core-authenticate-password) for PLAIN and [xmip-core-authenticate-scram](https://github.com/IlleNilsson/xmip-core-authenticate-scram) for SCRAM. The build hands them in, and Kafka reaches them through the capability's presenting trait (`transport::Presented::exchange`). Kafka frames the messages and links no mechanism (ADR-0068; the owner, 2026-12-04: *Each authentication should be in its module aka repo*).
+  - What each message says is its mechanism's module: [xmip-core-authenticate-password](https://github.com/xmip-io/xmip-core-authenticate-password) for PLAIN and [xmip-core-authenticate-scram](https://github.com/xmip-io/xmip-core-authenticate-scram) for SCRAM. The build hands them in, and Kafka reaches them through the capability's presenting trait (`transport::Presented::exchange`). Kafka frames the messages and links no mechanism (ADR-0068; the owner, 2026-12-04: *Each authentication should be in its module aka repo*).
   - The identity presented is the one going out in the mechanism the `sasl` setting names (`Configured::FRAMES`, SASL and a TLS client certificate; ADR-0019 clause 3). That is the Location's own `secret`, in the form the `sasl` setting names (`Configured::own`), or its Party's identity. It is read at each login and kept no longer. The user is the identity's value or the `user` setting.
   - The presenter is told whether TLS protects the connection, and PLAIN's refuses it in the clear.
   - A broker that answers a session lifetime is logged in again on the same connection at 85 per cent of it (KIP-368), counted on the node's clock.
@@ -33,7 +33,7 @@ Not spoken yet, recorded for after the demo of 2026-12-18: GSSAPI (Kerberos), OA
 
 This crate's tests prove Kafka's framing with a stand-in mechanism both ways (`tests/security/stand_in.rs`; ADR-0068). The test that logs in by the real SCRAM through the real identity gates belongs where concrete technologies meet, not here.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
 A Send Location produces to the topic its `topic` setting names, on the broker its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which `transport::destination::on_server` reads as that topic. A target naming another still wins — `invoices`, or `kafka://host:9092/invoices` (ADR-0064, amendment 2026-11-10).
 
@@ -50,7 +50,7 @@ leader that moved.
 
 On them rides the event capability (ADR-0065 clause 3):
 `event_wire::EventWire` implements
-[xmip-core-event](https://github.com/IlleNilsson/xmip-core-event)'s `Wire`,
+[xmip-core-event](https://github.com/xmip-io/xmip-core-event)'s `Wire`,
 and the Kafka protocol binding's rules are here, `event_wire::KafkaEventRules`
 (ADR-0065, amendment 2026-11-14): `ce_` headers, matched exactly. The wire
 answers them (`Wire::rules`), the event crate writes either mode over
@@ -92,4 +92,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
