@@ -17,16 +17,18 @@
 //! **The identity presented** is configured per Party, as ADR-0019 clause
 //! 3 has a Send side present the identity configured for the Party it
 //! reaches: here, the topic, the broker and the `client.id` the producer
-//! names itself with — what a broker keys its quotas and its logs on.
-//! That is accountability, not proof: this transport speaks neither SASL
-//! nor TLS yet (they are its next layers), and when it does, the
-//! credential joins the [`Topic`] a Party is configured with.
+//! names itself with — what a broker keys its quotas and its logs on — and
+//! the [`Security`] its connections take, as a Location's do: TLS with the
+//! Party's certificate, a SASL login with its password
+//! ([`Topic::secured_by`]). Until 2026-12-04 the wire spoke in the clear
+//! alone, and the `client.id` was accountability without proof.
 //!
 //! The connections to each Party are the capability's [`Pool`], kept open
 //! between events, so an event costs one produce and not a connect; one
 //! that fails is dropped, and the event goes again on a new one.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use event::binding::{Carried, Rules};
@@ -37,6 +39,7 @@ use xcore::PartyId;
 
 use crate::client::Client;
 use crate::records::{Entry, Header, Record};
+use crate::security::Security;
 
 /// The record header a `WireEvent`'s content type travels in.
 pub const CONTENT_TYPE: &str = "content-type";
@@ -55,9 +58,9 @@ impl Rules for KafkaEventRules {
     }
 }
 
-/// Where one Party's events are produced, and the name the producer
-/// presents there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where one Party's events are produced, the name the producer presents
+/// there, and how its connections are secured.
+#[derive(Clone, Debug)]
 pub struct Topic {
     /// The broker, `host:port`, that leads the partition.
     pub broker: String,
@@ -65,10 +68,14 @@ pub struct Topic {
     pub partition: i32,
     /// The `client.id` the producer presents.
     pub client: String,
+    /// How the connections to the broker are secured, and the identity
+    /// they present.
+    pub security: Arc<Security>,
 }
 
 impl Topic {
-    /// `topic`, partition 0, on the broker at `broker`, presenting `xmip`.
+    /// `topic`, partition 0, on the broker at `broker`, presenting `xmip`,
+    /// in the clear.
     #[must_use]
     pub fn new(broker: impl Into<String>, topic: impl Into<String>) -> Self {
         Self {
@@ -76,7 +83,16 @@ impl Topic {
             topic: topic.into(),
             partition: 0,
             client: "xmip".to_string(),
+            security: Arc::new(Security::plain(env!("CARGO_PKG_NAME"))),
         }
+    }
+
+    /// Its connections secured as `security` says: in TLS, logged in by
+    /// SASL, presenting the Party's identity.
+    #[must_use]
+    pub fn secured_by(mut self, security: Security) -> Self {
+        self.security = Arc::new(security);
+        self
     }
 
     /// This partition rather than 0.
@@ -147,7 +163,7 @@ impl Wire for EventWire {
         self.connections
             .exchange(
                 &party,
-                || Client::connect(&topic.broker, &topic.client, self.timeout),
+                || Client::secured(&topic.broker, &topic.client, self.timeout, &topic.security),
                 |client| {
                     let entry = Entry::new(None, Some(&carried.body)).with_headers(&headers);
                     client

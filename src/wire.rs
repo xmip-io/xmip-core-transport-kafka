@@ -16,7 +16,20 @@ use transport::error::{Result, classify, protocol_error};
 pub const API_PRODUCE: i16 = 0;
 pub const API_FETCH: i16 = 1;
 pub const API_METADATA: i16 = 3;
+/// `SaslHandshake` (KIP-43): the mechanism a client asks for, and those the
+/// broker offers.
+pub const API_SASL_HANDSHAKE: i16 = 17;
 pub const API_VERSIONS: i16 = 18;
+/// `SaslAuthenticate` (KIP-152): one SASL message each way, and from v1 the
+/// session's lifetime (KIP-368).
+pub const API_SASL_AUTHENTICATE: i16 = 36;
+
+/// The broker does not offer the mechanism asked for.
+pub const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
+/// A SASL request out of its place: before a handshake, or after it ended.
+pub const ILLEGAL_SASL_STATE: i16 = 34;
+/// The broker refused the client's proof.
+pub const SASL_AUTHENTICATION_FAILED: i16 = 58;
 
 /// The most one message may be.
 pub const MAX_MESSAGE: usize = 100 * 1024 * 1024;

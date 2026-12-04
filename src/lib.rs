@@ -18,8 +18,20 @@
 //!
 //! What is here is the protocol as it stands since message format 2:
 //! Metadata v1 to find the leader, Produce v3 acknowledged by all in-sync
-//! replicas, Fetch v4, record batches with their CRC-32C. Consumer groups,
-//! SASL, TLS, compression and idempotent producers are the next layers.
+//! replicas, Fetch v4, record batches with their CRC-32C.
+//!
+//! **Every connection is secured as its Location says** ([`security`]):
+//! in TLS, Xmip's own, presenting a Party's or Xmip's own certificate where
+//! the broker asks (the `tls` feature); and logged in by SASL — PLAIN over
+//! TLS, SCRAM-SHA-256 or SCRAM-SHA-512 — presenting the Location's secret
+//! or its Party's identity through the mechanism's presenter, and logged in
+//! again before the session's lifetime ends ([`sasl`]). The far end takes
+//! both: a [`Session`] accepted through the node's guard answers in TLS,
+//! and one handed an [`Admission`] logs its client in through the identity
+//! gates it asks ([`admission`]). The mechanisms are their modules', handed
+//! in by the build; Kafka frames their messages and links none (ADR-0068).
+//! Not spoken yet: GSSAPI, OAUTHBEARER and `AWS_MSK_IAM`; consumer groups,
+//! compression and idempotent producers.
 //!
 //! The origin URI carries what the fetch knew: `kafka://broker/orders/0?offset=41`.
 //!
@@ -32,6 +44,8 @@
 //! [`declaration`].
 
 #[cfg(feature = "default")]
+pub mod admission;
+#[cfg(feature = "default")]
 pub mod client;
 #[cfg(feature = "declaration")]
 pub mod declaration;
@@ -42,6 +56,10 @@ pub mod reading;
 #[cfg(feature = "default")]
 pub mod records;
 #[cfg(feature = "default")]
+pub mod sasl;
+#[cfg(feature = "default")]
+pub mod security;
+#[cfg(feature = "default")]
 pub mod session;
 #[cfg(feature = "default")]
 pub mod wire;
@@ -49,8 +67,12 @@ pub mod wire;
 #[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
+use std::sync::Arc;
+#[cfg(feature = "default")]
 use std::time::Duration;
 
+#[cfg(feature = "default")]
+pub use admission::Admission;
 #[cfg(feature = "default")]
 pub use client::{Client, TopicMetadata};
 #[cfg(feature = "default")]
@@ -59,6 +81,8 @@ use net::Target;
 pub use reading::Reading;
 #[cfg(feature = "default")]
 pub use records::Record;
+#[cfg(feature = "default")]
+pub use security::Security;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
@@ -90,12 +114,14 @@ pub struct KafkaTransport {
     /// The connection a receive fetches on, to the partition's leader:
     /// connected on the first receive and kept.
     fetchers: Pool<Client>,
+    /// How every connection is secured, and the identity it presents.
+    security: Arc<Security>,
 }
 
 #[cfg(feature = "default")]
 impl KafkaTransport {
     /// Speak to the cluster at `bootstrap` about `topic`, partition 0,
-    /// reading from its beginning.
+    /// reading from its beginning, in the clear.
     #[must_use]
     pub fn new(bootstrap: impl Into<String>, topic: impl Into<String>) -> Self {
         Self {
@@ -107,7 +133,15 @@ impl KafkaTransport {
             timeout: None,
             producers: Pool::new(),
             fetchers: Pool::new(),
+            security: Arc::new(Security::plain(env!("CARGO_PKG_NAME"))),
         }
+    }
+
+    /// Every connection secured as `security` says.
+    #[must_use]
+    pub fn secured_by(mut self, security: Security) -> Self {
+        self.security = Arc::new(security);
+        self
     }
 
     /// This partition rather than 0.
@@ -137,7 +171,13 @@ impl KafkaTransport {
     /// # Errors
     /// Where no broker could be reached or the topic has no leader.
     pub fn connect(&self) -> Result<Client> {
-        Client::to_leader(&self.bootstrap, &self.topic, &self.client, self.timeout)
+        Client::to_leader(
+            &self.bootstrap,
+            &self.topic,
+            &self.client,
+            self.timeout,
+            &self.security,
+        )
     }
 
     /// Bind as the far end clients connect to, and report the address.
@@ -181,7 +221,8 @@ impl Configured for KafkaTransport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        let mut transport = Self::new(address, settings.text("topic"));
+        let security = Security::read(env!("CARGO_PKG_NAME"), settings)?;
+        let mut transport = Self::new(address, settings.text("topic")).secured_by(security);
         if let Some(partition) = settings.optional_integer("partition") {
             // The declaration holds it within 31 bits.
             transport = transport.on_partition(i32::try_from(partition).unwrap_or(0));
@@ -190,6 +231,31 @@ impl Configured for KafkaTransport {
             transport = transport.from_offset(offset);
         }
         Ok(transport)
+    }
+
+    /// A Party's or Xmip's own certificate in TLS, and whatever a SASL
+    /// login presents, by the mechanism its `sasl` names.
+    const FRAMES: &'static [transport::Frame] =
+        &[transport::Frame::Certificate, transport::Frame::Sasl];
+
+    /// The Location's own secret, in the SASL mechanism its `sasl` names
+    /// (`Security::own`).
+    fn own(&self) -> Vec<transport::Form> {
+        self.security.own()
+    }
+
+    /// Kept for every connection, its secrets read as each connects
+    /// (`Security::presenting`).
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        let security = Arc::unwrap_or_clone(self.security).presenting(presenting)?;
+        self.security = Arc::new(security);
+        Ok(self)
+    }
+
+    /// A session's renewal counted on `clock`, its node's.
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
+        self.security = Arc::new(Arc::unwrap_or_clone(self.security).timed_by(clock));
+        self
     }
 }
 
@@ -260,7 +326,7 @@ impl KafkaTransport {
         let (broker, topic) = self.resolve(target);
         self.producers.exchange(
             broker,
-            || Client::connect(broker, &self.client, self.timeout),
+            || Client::secured(broker, &self.client, self.timeout, &self.security),
             |client| {
                 client
                     .produce(topic, self.partition, key.map(str::as_bytes), bytes)

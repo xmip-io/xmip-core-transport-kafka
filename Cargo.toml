@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/IlleNilsson/xmip-core-transport-kafka"
-description = "Kafka transport: one record is one Stream, the topic, partition and offset beside it; a Location produces or fetches on from its cursor through a broker, or accepts clients directly. Message format 2. A xmip-core-transport technology."
+description = "Kafka transport: one record is one Stream, the topic, partition and offset beside it; a Location produces or fetches on from its cursor through a broker, or accepts clients directly; TLS with a client certificate, and SASL PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512, both sides. Message format 2. A xmip-core-transport technology."
 publish.workspace = true
 
 [lib]
@@ -16,8 +16,15 @@ path = "src/lib.rs"
 # declaration takes the capability's `timeout`
 # (`transport::configured::timeout`).
 transport = { workspace = true }
-# A target read as a URI writes it (`net::Target`).
+# A target read as a URI writes it (`net::Target`). The SASL mechanisms
+# are their modules', reached through the capability's presenting and
+# admitting traits (`transport::Presented`, `transport::admit`), never
+# linked here (ADR-0068).
 net = { workspace = true, optional = true }
+# Xmip's TLS, which a Location's `tls = true` connects in: the hybrid key
+# exchange first, a client certificate presented where the identity holds
+# one (`tls::ClientSettings::presenting`).
+tls = { workspace = true, optional = true }
 # The estate's encoding primitives: the byte cursor and writer, the varint and zig-zag, and CRC-32C.
 codec = { workspace = true, optional = true }
 # The event capability's wire (ADR-0065 clause 3): the Wire this crate
@@ -37,6 +44,11 @@ xcore = { workspace = true }
 default = ["declaration", "dep:net", "dep:codec", "dep:event"]
 # The declaration alone.
 declaration = []
+# A Location's `tls = true`, SSL and SASL_SSL: Xmip's TLS to the broker, and
+# a far end answered through the node's guard (`transport::Guard`). Without
+# it, `tls = true` is refused in words. The technology's code, so the
+# default with it.
+tls = ["default", "transport/tls", "dep:tls"]
 
 # The module's timing program (doc/governance/rust-style.md section 5c): a
 # plain cargo test leaves it out, and the landing runs it after every other
@@ -77,6 +89,13 @@ node = { workspace = true }
 # the library itself uses none of the capability (unused_dependencies).
 resilience = { workspace = true }
 retry = { workspace = true }
+# A broker's and a Party's certificates the TLS tests present and trust
+# (`tls::fixture::signed`): test support, never a production build.
+tls = { workspace = true, features = ["test-support"] }
+# The presenting traits the login tests' stand-in mechanism implements
+# (`tests/security/stand_in.rs`): the capability's, never a mechanism's
+# module, which a technology's tests do not link (ADR-0068).
+authenticate = { workspace = true }
 
 [lints]
 workspace = true

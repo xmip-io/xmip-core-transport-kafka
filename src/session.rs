@@ -5,22 +5,32 @@
 //! Metadata names itself the leader of every partition, Produce appends,
 //! Fetch reads on from an offset. Replication, retention, consumer groups
 //! and the rest of a cluster are a broker's.
+//!
+//! A session answers in TLS where it is accepted through the node's guard
+//! ([`Session::guarded`], the `tls` feature), what the handshake proved of
+//! the client kept under the names the identity gates read; and logs its
+//! client in by SASL where it is handed an [`Admission`], the gates it asks
+//! (`crate::admission`). What it answers from its logs is `log.rs`.
+
+mod log;
 
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use transport::Taken;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, TransportError, classify, protocol_error};
 use transport::socket;
 
-use crate::records::{Entry, Record, decode_batches, encode_batch};
+use crate::admission::{Admission, unadmitted};
+use crate::records::Record;
+use crate::security::Duplex;
 use crate::wire::{
-    API_FETCH, API_METADATA, API_PRODUCE, API_VERSIONS, Kafka, KafkaWrite, read_message,
-    read_request, response,
+    API_FETCH, API_METADATA, API_PRODUCE, API_SASL_AUTHENTICATE, API_SASL_HANDSHAKE, API_VERSIONS,
+    KafkaWrite, read_message, read_request, response,
 };
 
 /// What the client did, as [`Session::next_event`] reports it.
@@ -33,10 +43,23 @@ pub enum Event {
 }
 
 pub struct Session {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    /// The connection, TLS or not, read through one buffer for its life
+    /// and written through it unbuffered.
+    connection: BufReader<Box<dyn Duplex>>,
+    /// The socket beneath, which a session closes.
+    socket: TcpStream,
     peer: SocketAddr,
     local: String,
+    /// What a TLS handshake proved of the client, under the names the
+    /// identity gates read; nothing in the clear.
+    observed: Vec<(String, String)>,
+    /// The key exchange a TLS handshake agreed.
+    key_exchange: Option<String>,
+    /// What protects the connection: TLS where it was accepted through the
+    /// node's guard, what a login is opened on.
+    channel: transport::Channel,
+    /// The gates a client logs in through, where it must.
+    admission: Option<Admission>,
     logs: BTreeMap<(String, i32), Vec<Record>>,
     pending: Vec<Taken>,
     refusing: Option<(i16, u32)>,
@@ -45,28 +68,96 @@ pub struct Session {
 }
 
 impl Session {
-    /// Accept one client on `listener`.
+    /// Accept one client on `listener`, in the clear.
     ///
     /// # Errors
     /// Where the connection could not be accepted.
     pub fn accept(listener: &TcpListener, timeout: Option<Duration>) -> Result<Self> {
         let (stream, peer) = socket::accept_tcp(listener, timeout)?;
-        let local = stream
-            .local_addr()
-            .map_err(|e| classify("reading the local address", &e))?
-            .to_string();
-        let (reader, writer) = socket::split(stream)?;
-        Ok(Self {
-            reader,
-            writer,
+        let beneath = beneath(&stream, peer)?;
+        Ok(Self::over(Box::new(stream), beneath, false))
+    }
+
+    /// Accept one client on `listener` in TLS, answered through `guard`,
+    /// the node's: its handshake finished before a request is read, and
+    /// what it proved of the client kept ([`Session::observed`]).
+    ///
+    /// # Errors
+    /// Where the connection could not be accepted, or its handshake failed:
+    /// a client that is not TLS, or whose certificate the guard does not
+    /// take.
+    #[cfg(feature = "tls")]
+    pub fn guarded(
+        listener: &TcpListener,
+        timeout: Option<Duration>,
+        guard: &transport::Guard,
+    ) -> Result<Self> {
+        let (stream, peer) = socket::accept_tcp(listener, timeout)?;
+        let beneath = beneath(&stream, peer)?;
+        let (guarded, observed) = guard.answer(stream)?;
+        let key_exchange = guarded
+            .conn
+            .negotiated_key_exchange_group()
+            .map(|group| format!("{:?}", group.name()));
+        let mut session = Self::over(Box::new(guarded), beneath, true);
+        session.observed = observed;
+        session.key_exchange = key_exchange;
+        Ok(session)
+    }
+
+    /// A session over `connection`, what is [`Beneath`] it, TLS protecting it
+    /// where `protected` says.
+    fn over(connection: Box<dyn Duplex>, beneath: Beneath, protected: bool) -> Self {
+        let Beneath {
+            socket,
             peer,
             local,
+        } = beneath;
+        Self {
+            connection: BufReader::new(connection),
+            socket,
+            peer,
+            local,
+            observed: Vec::new(),
+            key_exchange: None,
+            channel: transport::Channel::protected_if(protected),
+            admission: None,
             logs: BTreeMap::new(),
             pending: Vec::new(),
             refusing: None,
             acks: None,
             batch: None,
-        })
+        }
+    }
+
+    /// Log the client in through `admission` before answering anything
+    /// but `ApiVersions` and the login itself.
+    #[must_use]
+    pub fn admitting(mut self, admission: Admission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    /// Who the client proved to be and the mechanism it proved it by, once
+    /// it logged in.
+    #[must_use]
+    pub fn logged_in(&self) -> Option<(&str, &str)> {
+        self.admission.as_ref().and_then(Admission::logged_in)
+    }
+
+    /// What the TLS handshake proved of the client, under the names the
+    /// identity gates read: its certificate's subject, issuer and
+    /// fingerprint; nothing in the clear or where it presented none.
+    #[must_use]
+    pub fn observed(&self) -> &[(String, String)] {
+        &self.observed
+    }
+
+    /// The key exchange the TLS handshake agreed, as TLS names it:
+    /// `X25519MLKEM768` first; `None` in the clear.
+    #[must_use]
+    pub fn key_exchange(&self) -> Option<&str> {
+        self.key_exchange.as_deref()
     }
 
     /// Answer a fetch as a broker does, with the whole batch that holds the
@@ -145,20 +236,26 @@ impl Session {
     /// the client asked for what this session does not serve.
     pub fn next_event(&mut self) -> Result<Option<Event>> {
         loop {
-            let Some(message) = read_message(&mut self.reader)? else {
+            let Some(message) = read_message(&mut self.connection)? else {
                 return Ok(None);
             };
             let (header, body) = read_request(&message)?;
+            if let Some(Err(refused)) = self.admission.as_ref().map(|a| a.admits(header.api_key)) {
+                // Closed unanswered, as a broker closes a connection that
+                // skips its login or outlives its session.
+                let _ = self.socket.shutdown(Shutdown::Both);
+                return Err(refused);
+            }
             let mut reader = Cursor::new(body);
             let mut answer = Vec::new();
+            let mut closing = None;
             let event = match header.api_key {
                 API_VERSIONS => {
-                    answer.i16_be(0).count(3);
-                    for (key, min, max) in
-                        [(API_PRODUCE, 3, 3), (API_FETCH, 4, 4), (API_METADATA, 1, 1)]
-                    {
-                        answer.i16_be(key).i16_be(min).i16_be(max);
-                    }
+                    self.answer_versions(&mut answer);
+                    None
+                }
+                API_SASL_HANDSHAKE | API_SASL_AUTHENTICATE => {
+                    closing = self.answer_login(header.api_key, &mut reader, &mut answer)?;
                     None
                 }
                 API_METADATA => {
@@ -174,150 +271,85 @@ impl Session {
                 }
             };
             let bytes = response(header.correlation, &answer);
-            self.writer
+            let writer = self.connection.get_mut();
+            writer
                 .write_all(&bytes)
                 .map_err(|e| classify("writing a response", &e))?;
-            self.writer
+            writer
                 .flush()
                 .map_err(|e| classify("flushing a response", &e))?;
+            if let Some(refused) = closing {
+                // Answered in words, then closed once the client has read it.
+                let _ = socket::finish(&self.socket);
+                return Err(refused);
+            }
             if let Some(event) = event {
                 return Ok(Some(event));
             }
         }
     }
 
-    /// Metadata v1: this session is broker 0 and leads partition 0 of every
-    /// topic asked for.
-    fn answer_metadata(&self, reader: &mut Cursor<'_>, answer: &mut Vec<u8>) -> Result<()> {
-        let count = reader.count()?;
-        let mut topics = Vec::with_capacity(count);
-        for _ in 0..count {
-            topics.push(reader.nullable_string()?.unwrap_or_default());
+    /// `ApiVersions`: what this session serves, the login among it where
+    /// it admits clients.
+    fn answer_versions(&self, answer: &mut Vec<u8>) {
+        let served = [(API_PRODUCE, 3), (API_FETCH, 4), (API_METADATA, 1)];
+        let sasl = [(API_SASL_HANDSHAKE, 1), (API_SASL_AUTHENTICATE, 1)];
+        let login: &[(i16, i16)] = if self.admission.is_some() { &sasl } else { &[] };
+        answer.i16_be(0).count(served.len() + login.len());
+        for (key, version) in served.iter().chain(login) {
+            answer.i16_be(*key).i16_be(*version).i16_be(*version);
         }
-        let (host, port) = self.local.rsplit_once(':').unwrap_or((&self.local, "0"));
-        answer.count(1).i32_be(0).nullable_string(Some(host));
-        answer
-            .i32_be(port.parse().unwrap_or(0))
-            .nullable_string(None)
-            .i32_be(0);
-        answer.count(topics.len());
-        for topic in &topics {
-            answer.i16_be(0).nullable_string(Some(topic)).i8(0).count(1);
-            answer
-                .i16_be(0)
-                .i32_be(0)
-                .i32_be(0)
-                .count(1)
-                .i32_be(0)
-                .count(1)
-                .i32_be(0);
-        }
-        Ok(())
     }
 
-    /// Produce v3: append every batch, answer the base offset of each — or,
-    /// while [`Session::refusing`], the error it names and nothing kept.
-    fn answer_produce(
+    /// `SaslHandshake` or `SaslAuthenticate`, through the admission where
+    /// the session has one; refused as a broker's listener without SASL
+    /// refuses them where it has none. Why the connection closes once
+    /// answered, where it does.
+    fn answer_login(
         &mut self,
+        api_key: i16,
         reader: &mut Cursor<'_>,
         answer: &mut Vec<u8>,
-    ) -> Result<Option<Event>> {
-        reader.nullable_string()?;
-        self.acks = Some(reader.i16_be()?);
-        reader.i32_be()?;
-        let topics = reader.count()?;
-        answer.count(topics);
-        let mut first = None;
-        let refused = match self.refusing {
-            Some((code, times)) if times > 0 => {
-                self.refusing = Some((code, times - 1));
-                Some(code)
-            }
-            _ => None,
+    ) -> Result<Option<TransportError>> {
+        let Some(admission) = self.admission.as_mut() else {
+            unadmitted(api_key, answer);
+            return Ok(Some(TransportError::retryable(
+                "the client asked to log in by SASL, and this far end logs no client in",
+            )));
         };
-        for _ in 0..topics {
-            let topic = reader.nullable_string()?.unwrap_or_default();
-            let partitions = reader.count()?;
-            answer.nullable_string(Some(&topic)).count(partitions);
-            for _ in 0..partitions {
-                let partition = reader.i32_be()?;
-                let set = reader.nullable_bytes()?.unwrap_or(&[]);
-                if let Some(code) = refused {
-                    answer.i32_be(partition).i16_be(code).i64_be(-1).i64_be(-1);
-                    continue;
-                }
-                let base = self.append(&topic, partition, set, &mut first)?;
-                answer.i32_be(partition).i16_be(0).i64_be(base).i64_be(-1);
-            }
+        if api_key == API_SASL_HANDSHAKE {
+            admission.handshake(reader, answer, self.channel)?;
+            Ok(None)
+        } else {
+            admission.authenticate(reader, answer)
         }
-        answer.i32_be(0);
-        Ok(first.map(Event::Produced))
     }
+}
 
-    /// Fetch v4: the records from the offset on, in one batch — or, served
-    /// [`Session::in_batches`], from the start of the batch that holds it.
-    fn answer_fetch(&self, reader: &mut Cursor<'_>, answer: &mut Vec<u8>) -> Result<Option<Event>> {
-        for _ in 0..4 {
-            reader.i32_be()?;
-        }
-        reader.i8()?;
-        let topics = reader.count()?;
-        answer.i32_be(0).count(topics);
-        let mut fetched = None;
-        for _ in 0..topics {
-            let topic = reader.nullable_string()?.unwrap_or_default();
-            let partitions = reader.count()?;
-            answer.nullable_string(Some(&topic)).count(partitions);
-            for _ in 0..partitions {
-                let partition = reader.i32_be()?;
-                let offset = reader.i64_be()?;
-                reader.i32_be()?;
-                let log = self.logs.get(&(topic.clone(), partition));
-                let high = log.map_or(0, |l| i64::try_from(l.len()).unwrap_or(0));
-                let set = log.map_or_else(Vec::new, |l| {
-                    let asked = usize::try_from(offset).unwrap_or(0).min(l.len());
-                    let from = self.batch.map_or(asked, |size| asked - asked % size.max(1));
-                    let records: Vec<Entry<'_>> = l[from..].iter().map(Entry::from).collect();
-                    if records.is_empty() {
-                        Vec::new()
-                    } else {
-                        encode_batch(i64::try_from(from).unwrap_or(offset), &records)
-                    }
-                });
-                answer.i32_be(partition).i16_be(0).i64_be(high).i64_be(high);
-                answer.count(0).nullable_bytes(Some(&set));
-                fetched = Some(Event::Fetched {
-                    topic: topic.clone(),
-                    offset,
-                });
-            }
-        }
-        Ok(fetched)
-    }
+/// What lies beneath a session's connection: the socket it closes, the
+/// client's address and its own.
+struct Beneath {
+    socket: TcpStream,
+    peer: SocketAddr,
+    local: String,
+}
 
-    /// Append the records of `set` to the log; the base offset, and the
-    /// first record into `first`, the rest pending.
-    fn append(
-        &mut self,
-        topic: &str,
-        partition: i32,
-        set: &[u8],
-        first: &mut Option<Taken>,
-    ) -> Result<i64> {
-        let records = decode_batches(set)?;
-        let log = self.logs.entry((topic.to_string(), partition)).or_default();
-        let base = i64::try_from(log.len()).unwrap_or(0);
-        for (i, record) in records.into_iter().enumerate() {
-            let offset = base + i64::try_from(i).unwrap_or(0);
-            let origin = format!("kafka://{}/{topic}/{partition}?offset={offset}", self.peer);
-            let arrived = Taken::new(origin, record.value.clone().unwrap_or_default());
-            if first.is_none() {
-                *first = Some(arrived);
-            } else {
-                self.pending.push(arrived);
-            }
-            log.push(Record { offset, ..record });
-        }
-        Ok(base)
-    }
+/// What lies beneath `stream`, a connection accepted from `peer`.
+///
+/// # Errors
+/// Where the socket could not be cloned or its address read: a client that
+/// already hung up.
+fn beneath(stream: &TcpStream, peer: SocketAddr) -> Result<Beneath> {
+    let socket = stream
+        .try_clone()
+        .map_err(|e| classify("cloning the connection", &e))?;
+    let local = stream
+        .local_addr()
+        .map_err(|e| classify("reading the local address", &e))?
+        .to_string();
+    Ok(Beneath {
+        socket,
+        peer,
+        local,
+    })
 }

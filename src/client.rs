@@ -1,9 +1,12 @@
 //! The client's side of one connection to a broker: metadata, produce,
 //! fetch — the three requests a Location needs to append to a partition
-//! and to read on from an offset.
+//! and to read on from an offset — over the connection its [`Security`]
+//! secures, logged in before the first and again before its session's
+//! lifetime ends (`crate::sasl`).
 
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::time::Duration;
 
 use transport::error::{Result, TransportError, classify, protocol_error};
@@ -11,6 +14,7 @@ use transport::pool::{Pooled, alive};
 use transport::socket;
 
 use crate::records::{Entry, Record, decode_batches, encode_batch};
+use crate::security::{Duplex, Security};
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 
@@ -35,26 +39,67 @@ pub struct TopicMetadata {
 /// One connection to a broker, kept between requests while the broker
 /// keeps it open.
 pub struct Client {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    /// The connection, TLS or not, read through one buffer for its life
+    /// and written through it unbuffered.
+    connection: BufReader<Box<dyn Duplex>>,
+    /// The socket beneath, which says whether the broker closed it.
+    socket: TcpStream,
+    /// The `client.id` every request names.
     name: String,
+    pub(crate) security: Arc<Security>,
+    /// When the session is logged in again, on the Clock's monotonic
+    /// reading: before its lifetime ends (KIP-368).
+    pub(crate) renew_at: Option<i128>,
     correlation: i32,
 }
 
 impl Client {
-    /// Connect to `broker`.
+    /// Connect to `broker` in the clear, logging in by nothing.
     ///
     /// # Errors
     /// Where the broker could not be reached.
     pub fn connect(broker: &str, client: &str, timeout: Option<Duration>) -> Result<Self> {
-        let stream = socket::connect_tcp(broker, timeout)?;
-        let (reader, writer) = socket::split(stream)?;
-        Ok(Self {
-            reader,
-            writer,
+        let plain = Arc::new(Security::plain(env!("CARGO_PKG_NAME")));
+        Self::secured(broker, client, timeout, &plain)
+    }
+
+    /// Connect to `broker` as `security` says: in TLS where it asks, and
+    /// logged in by its SASL mechanism before this returns.
+    ///
+    /// # Errors
+    /// Where the broker could not be reached, TLS could not be agreed, or
+    /// the login was refused; each in words.
+    pub fn secured(
+        broker: &str,
+        client: &str,
+        timeout: Option<Duration>,
+        security: &Arc<Security>,
+    ) -> Result<Self> {
+        let tcp = socket::connect_tcp(broker, timeout)?;
+        let socket = tcp
+            .try_clone()
+            .map_err(|e| classify("cloning the connection", &e))?;
+        let host = net::authority::host_of(broker);
+        let connection = BufReader::new(security.wrap(host, tcp)?);
+        let mut client = Self {
+            connection,
+            socket,
             name: client.to_string(),
+            security: Arc::clone(security),
+            renew_at: None,
             correlation: 0,
-        })
+        };
+        if let Some(sasl) = security.sasl {
+            client.log_in(sasl)?;
+        }
+        Ok(client)
+    }
+
+    /// When the connection is logged in again, on the Clock's monotonic
+    /// reading: where the broker answered a session lifetime.
+    #[must_use]
+    pub const fn renews_at(&self) -> Option<i128> {
+        self.renew_at
     }
 
     /// Connect to the leader of `topic`'s partitions, asking `bootstrap`
@@ -68,13 +113,14 @@ impl Client {
         topic: &str,
         client: &str,
         timeout: Option<Duration>,
+        security: &Arc<Security>,
     ) -> Result<Self> {
-        let mut near = Self::connect(bootstrap, client, timeout)?;
+        let mut near = Self::secured(bootstrap, client, timeout, security)?;
         let metadata = near.metadata(topic)?;
         if metadata.leader.is_empty() || metadata.leader == bootstrap {
             return Ok(near);
         }
-        Self::connect(&metadata.leader, client, timeout)
+        Self::secured(&metadata.leader, client, timeout, security)
     }
 
     /// Metadata v1 for `topic`.
@@ -82,6 +128,7 @@ impl Client {
     /// # Errors
     /// Where the broker went away, or answered an error for the topic.
     pub fn metadata(&mut self, topic: &str) -> Result<TopicMetadata> {
+        self.renewed()?;
         let mut body = Vec::new();
         body.count(1).nullable_string(Some(topic));
         let answer = self.call(API_METADATA, 1, &body)?;
@@ -152,6 +199,7 @@ impl Client {
     /// # Errors
     /// Where the broker went away or answered an error.
     pub fn produce_entry(&mut self, topic: &str, partition: i32, entry: Entry<'_>) -> Result<i64> {
+        self.renewed()?;
         let batch = encode_batch(0, &[entry]);
         let mut body = Vec::new();
         body.nullable_string(None)
@@ -185,6 +233,7 @@ impl Client {
     /// # Errors
     /// Where the broker went away or answered an error.
     pub fn fetch(&mut self, topic: &str, partition: i32, offset: i64) -> Result<Vec<Record>> {
+        self.renewed()?;
         let mut body = Vec::new();
         body.i32_be(-1)
             .i32_be(100)
@@ -222,17 +271,24 @@ impl Client {
         decode_batches(set)
     }
 
-    fn call(&mut self, api_key: i16, api_version: i16, body: &[u8]) -> Result<Vec<u8>> {
+    /// One request and its answer, past the correlation ID.
+    pub(crate) fn call(&mut self, api_key: i16, api_version: i16, body: &[u8]) -> Result<Vec<u8>> {
         self.correlation += 1;
         let message = request(api_key, api_version, self.correlation, &self.name, body);
-        self.writer
+        let writer = self.connection.get_mut();
+        writer
             .write_all(&message)
             .map_err(|e| classify("writing a request", &e))?;
-        self.writer
+        writer
             .flush()
             .map_err(|e| classify("flushing a request", &e))?;
-        let answer = read_message(&mut self.reader)?
-            .ok_or_else(|| protocol_error("the broker closed before answering"))?;
+        let answer = read_message(&mut self.connection)?.ok_or_else(|| {
+            protocol_error(format!(
+                "the broker closed before answering: a listener that asks for SASL or TLS \
+                 closes so, and the Location connects {}",
+                self.security.protocol()
+            ))
+        })?;
         let mut reader = Cursor::new(&answer);
         if reader.i32_be()? != self.correlation {
             return Err(protocol_error("an answer to another request"));
@@ -244,12 +300,12 @@ impl Client {
 impl Pooled for Client {
     /// While the broker has not closed the connection.
     fn usable(&mut self) -> bool {
-        alive(&self.writer)
+        alive(&self.socket)
     }
 }
 
 /// A broker error code as an error: the retriable ones retryable.
-fn broker_error(code: i16, what: &str) -> TransportError {
+pub(crate) fn broker_error(code: i16, what: &str) -> TransportError {
     let message = format!("the broker answered {what} with error {code}");
     match code {
         3 | 5 | 6 | 7 | 8 | 9 | 13 | 14 | 15 | 16 | 19 | 20 => TransportError::retryable(message),

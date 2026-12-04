@@ -1,7 +1,61 @@
 //! This technology's declaration: the transport guide's "The declaration",
-//! `module/core/capability/transport/doc/adding-a-transport.md`.
+//! `module/core/capability/transport/doc/adding-a-transport.md`. The
+//! settings that secure a connection to a broker are said once here, for
+//! every technology that speaks Kafka on the wire ([`SECURITY`]).
 
-use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
+use xcore::settings::{Applies, Fixed, Kind, Presence, Setting, Settings};
+
+/// The SASL mechanisms a Location logs in by, as a broker lists them: what
+/// the `sasl` setting chooses among.
+pub const SASL_MECHANISMS: &[&str] = &["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"];
+
+/// Whether every connection to a broker is TLS.
+pub const TLS: Setting = Setting {
+    name: "tls",
+    kind: Kind::Boolean,
+    presence: Presence::Default(Fixed::Boolean(false)),
+    meaning: "Connect to every broker in TLS, Xmip's own: the broker's certificate checked \
+              against the system's trust store, and a client certificate presented where the \
+              Party or Xmip's own identity holds one (SSL, or SASL_SSL with sasl).",
+    applies: Applies::Both,
+};
+
+/// The name a broker's certificate must carry.
+pub const TLS_NAME: Setting = Setting {
+    name: "tls_name",
+    kind: Kind::Text,
+    presence: Presence::Optional,
+    meaning: "The name the broker's certificate must carry, where it is not the broker's \
+              host: b-1.example.",
+    applies: Applies::Both,
+};
+
+/// The SASL mechanism every connection logs in by.
+pub const SASL: Setting = Setting {
+    name: "sasl",
+    kind: Kind::Choice {
+        choices: SASL_MECHANISMS,
+    },
+    presence: Presence::Optional,
+    meaning: "The SASL mechanism every connection logs in by, presenting the Location's \
+              secret or the Party's password; none when left out (PLAINTEXT, or SSL with \
+              tls). PLAIN only over TLS.",
+    applies: Applies::Both,
+};
+
+/// The user a login presents a password for.
+pub const USER: Setting = Setting {
+    name: "user",
+    kind: Kind::Text,
+    presence: Presence::Optional,
+    meaning: "The user PLAIN and SCRAM log in as, where the identity presented names none.",
+    applies: Applies::Both,
+};
+
+/// What secures a connection to a broker, in the order a Location's
+/// settings list it: every technology speaking Kafka declares these, read by
+/// one reading (`crate::security::Security::read`).
+pub const SECURITY: [Setting; 4] = [TLS, TLS_NAME, SASL, USER];
 
 /// Every setting a Location takes beyond its address, the bootstrap
 /// broker, `host:9092`, both sides ask first.
@@ -40,6 +94,10 @@ pub const SETTINGS: &Settings = &Settings {
             None,
             "How long a broker that stops mid-message is waited on.",
         ),
+        TLS,
+        TLS_NAME,
+        SASL,
+        USER,
     ],
 };
 
