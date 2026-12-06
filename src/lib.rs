@@ -12,9 +12,9 @@
 //! cycle failed, so a failed record is fetched again. A Send Location
 //! produces, and a record counts as sent only once every in-sync replica
 //! has it: Xmip acknowledges only what is durable, so a leader that fails
-//! over loses nothing acknowledged. Either may instead accept clients
-//! directly through [`Session`], one broker's worth of protocol for one
-//! connection over logs kept in memory.
+//! over loses nothing acknowledged. [`Session`] is one broker's worth of
+//! protocol for one connection over logs kept in memory, the far end a
+//! test stands up (ADR-0051); no Location accepts clients through it.
 //!
 //! What is here is the protocol as it stands since message format 2:
 //! Metadata v1 to find the leader, Produce v3 acknowledged by all in-sync
