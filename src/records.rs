@@ -11,11 +11,11 @@
 
 use codec::crc::CRC_32_ISCSI;
 use codec::cursor::Cursor;
-use codec::varint::{unzigzag, zigzag};
+use codec::varint::{MAX_LENGTH, unzigzag, zigzag};
 use codec::writer::ByteWriter;
 use transport::error::{Result, protocol_error};
 
-use crate::wire::prefix;
+use crate::wire::{fill, prefix};
 
 /// A record header: its key and its value. A null value — length -1 on
 /// the wire — is read as an empty one.
@@ -57,6 +57,26 @@ impl<'a> Entry<'a> {
         self.headers = headers;
         self
     }
+
+    /// The most bytes this entry takes as a record, its length before it:
+    /// its keys and values, a byte of attributes, and at most
+    /// [`MAX_LENGTH`] for each varint — the length, the two deltas, the
+    /// key's, the value's, the header count and two for each header.
+    fn most(&self) -> usize {
+        let varints = self.headers.len().saturating_mul(2).saturating_add(6);
+        let fields = [self.key, self.value]
+            .into_iter()
+            .flatten()
+            .map(<[u8]>::len);
+        let headers = self
+            .headers
+            .iter()
+            .flat_map(|(key, value)| [key.len(), value.len()]);
+        fields
+            .chain(headers)
+            .fold(varints.saturating_mul(MAX_LENGTH), usize::saturating_add)
+            .saturating_add(1)
+    }
 }
 
 impl<'a> From<&'a Record> for Entry<'a> {
@@ -71,15 +91,63 @@ fn signed(value: usize, field: &str) -> Result<u64> {
     Ok(zigzag(prefix(value, field)?))
 }
 
+/// The bytes of a batch's header: its base offset and its length, the
+/// partition leader epoch, the magic and the CRC, then the attributes to
+/// the record count.
+const BATCH_HEADER: usize = 61;
+
+/// The most bytes a batch of `records` takes: what [`put_batch`] reserves.
+#[must_use]
+pub fn batch_most(records: &[Entry<'_>]) -> usize {
+    records.iter().fold(BATCH_HEADER, |most, entry| {
+        most.saturating_add(entry.most())
+    })
+}
+
 /// One batch of `records`, key, value and headers each, starting at
 /// `base_offset`.
 ///
 /// # Errors
 /// More records, or a longer batch, than its `INT32` prefix holds.
 pub fn encode_batch(base_offset: i64, records: &[Entry<'_>]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    put_batch(&mut out, base_offset, records)?;
+    Ok(out)
+}
+
+/// One batch of `records`, key, value and headers each, starting at
+/// `base_offset`, written after what `out` holds: a request takes the batch
+/// where it goes, rather than a copy of one written apart.
+///
+/// # Errors
+/// More records, or a longer batch, than its `INT32` prefix holds; `out`
+/// is then as it was.
+pub fn put_batch(out: &mut Vec<u8>, base_offset: i64, records: &[Entry<'_>]) -> Result<()> {
+    let start = out.len();
+    let put = write_batch(out, start, base_offset, records);
+    if put.is_err() {
+        out.truncate(start);
+    }
+    put
+}
+
+/// What [`put_batch`] writes, from `start` in `out` on.
+fn write_batch(
+    out: &mut Vec<u8>,
+    start: usize,
+    base_offset: i64,
+    records: &[Entry<'_>],
+) -> Result<()> {
     let count: i32 = prefix(records.len(), "a batch's records")?;
-    let mut body = Vec::new();
-    body.i16_be(0) // attributes: no compression
+    out.reserve(batch_most(records));
+    // The length and the CRC count what follows them: zeros hold their
+    // places until that is written.
+    out.i64_be(base_offset)
+        .i32_be(0) // the length, filled in below
+        .i32_be(-1) // partition leader epoch
+        .byte(2) // magic
+        .u32_be(0) // the CRC, filled in below
+        .i16_be(0) // attributes: no compression
         .i32_be(count.saturating_sub(1).max(0)) // the last offset delta
         .i64_be(0) // first timestamp
         .i64_be(0) // max timestamp
@@ -87,11 +155,15 @@ pub fn encode_batch(base_offset: i64, records: &[Entry<'_>]) -> Result<Vec<u8>> 
         .i16_be(-1) // producer epoch
         .i32_be(-1) // base sequence
         .i32_be(count);
+    // A record goes behind its length, so it is written here first: one
+    // buffer for the batch, as long as its longest record.
+    let longest = records.iter().map(Entry::most).max();
+    let mut record = Vec::with_capacity(longest.unwrap_or_default());
     for (delta, entry) in records.iter().enumerate() {
-        let mut record = vec![0u8]; // attributes
-        // The timestamp and offset deltas.
+        record.clear();
         record
-            .varint(zigzag(0))
+            .byte(0) // attributes
+            .varint(zigzag(0)) // the timestamp delta
             .varint(signed(delta, "an offset delta")?);
         for field in [entry.key, entry.value] {
             match field {
@@ -109,20 +181,17 @@ pub fn encode_batch(base_offset: i64, records: &[Entry<'_>]) -> Result<Vec<u8>> 
                 .varint(signed(value.len(), "a header value")?)
                 .bytes(value);
         }
-        body.varint(signed(record.len(), "a record")?)
-            .bytes(&record);
+        out.varint(signed(record.len(), "a record")?).bytes(&record);
     }
-    // The batch's length counts the epoch, the magic and the CRC (9 bytes)
-    // before the body; past what a usize holds is past what its prefix does.
-    let length = body.len().saturating_add(9);
-    let mut out = Vec::with_capacity(length.saturating_add(12));
-    out.i64_be(base_offset)
-        .i32_be(prefix(length, "a batch")?)
-        .i32_be(-1) // partition leader epoch
-        .byte(2) // magic
-        .u32_be(CRC_32_ISCSI.checksum(&body))
-        .bytes(&body);
-    Ok(out)
+    // The length counts from the partition leader epoch on, 12 bytes in;
+    // the CRC from the attributes on, 21 bytes in. The header was written
+    // above, so neither subtraction saturates.
+    let written = out.len().saturating_sub(start);
+    let length: i32 = prefix(written.saturating_sub(12), "a batch")?;
+    fill(out, start.saturating_add(8), length.to_be_bytes())?;
+    let checked = out.get(start.saturating_add(21)..).unwrap_or_default();
+    let crc = CRC_32_ISCSI.checksum(checked);
+    fill(out, start.saturating_add(17), crc.to_be_bytes())
 }
 
 /// Every record in `bytes`, one batch after another.
@@ -266,6 +335,27 @@ mod tests {
         let again = encode_batch(5, &[Entry::from(&records[0])]).expect("encoded");
         let read = decode_batches(&again).expect("again");
         assert_eq!(read[0].headers, headers, "a record written as it was read");
+    }
+
+    #[test]
+    fn a_batch_is_put_after_what_the_buffer_holds_within_its_most() {
+        let headers: Vec<Header> = vec![("ce_id".to_string(), b"1".to_vec())];
+        let entries = [
+            Entry::new(Some(b"k"), Some(b"first")).with_headers(&headers),
+            Entry::new(None, Some(&[0; 300])),
+        ];
+        let mut out = b"held".to_vec();
+        put_batch(&mut out, 7, &entries).expect("put");
+        let alone = encode_batch(7, &entries).expect("encoded");
+        assert_eq!(out, [&b"held"[..], &alone].concat());
+        assert!(alone.len() <= batch_most(&entries), "{}", alone.len());
+        let read = decode_batches(&out[4..]).expect("decode");
+        assert_eq!(read[1].value.as_deref(), Some(&[0; 300][..]));
+        let mut short = [0u8; 3];
+        assert_matches!(fill(&mut short, 0, [1, 2, 3, 4]), Err(_), "past the end");
+        assert_matches!(fill(&mut short, 4, [1]), Err(_), "past the end");
+        fill(&mut short, 1, [1, 2]).expect("in place");
+        assert_eq!(short, [0, 1, 2]);
     }
 
     #[test]

@@ -140,8 +140,8 @@ impl Admission {
         let offered = self.admit.mechanisms();
         self.exchange = self
             .admit
-            .exchange(&mechanism, &Opening::on(channel))
-            .map(|exchange| (mechanism, exchange));
+            .exchange(mechanism, &Opening::on(channel))
+            .map(|exchange| (mechanism.to_owned(), exchange));
         let error = if self.exchange.is_some() {
             0
         } else {

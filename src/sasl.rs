@@ -110,7 +110,8 @@ impl Client {
 
     /// `SaslHandshake` v1 for `sasl`.
     fn handshake(&mut self, sasl: &str) -> Result<()> {
-        let mut body = Vec::new();
+        // The mechanism behind its INT16 length.
+        let mut body = Vec::with_capacity(sasl.len().saturating_add(2));
         body.nullable_string(Some(sasl))?;
         let answer = self.call(API_SASL_HANDSHAKE, 1, &body)?;
         let mut reader = Cursor::new(&answer);
@@ -136,7 +137,8 @@ impl Client {
     /// One `SaslAuthenticate` v1: `bytes` out, the broker's answer and the
     /// session's lifetime in milliseconds back, 0 for none.
     fn step(&mut self, sasl: &str, bytes: &[u8]) -> Result<(Vec<u8>, i64)> {
-        let mut body = Vec::new();
+        // The bytes behind their INT32 length.
+        let mut body = Vec::with_capacity(bytes.len().saturating_add(4));
         body.nullable_bytes(Some(bytes))?;
         let answer = self.call(API_SASL_AUTHENTICATE, 1, &body)?;
         let mut reader = Cursor::new(&answer);

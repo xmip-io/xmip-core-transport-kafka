@@ -61,7 +61,8 @@ pub struct Session {
     channel: transport::Channel,
     /// The gates a client logs in through, where it must.
     admission: Option<Admission>,
-    logs: BTreeMap<(String, i32), Vec<Record>>,
+    /// Each topic's partitions, looked up by the name as it was read.
+    logs: BTreeMap<String, BTreeMap<i32, Vec<Record>>>,
     pending: VecDeque<Taken>,
     refusing: Option<(i16, u32)>,
     acks: Option<i16>,
@@ -207,14 +208,20 @@ impl Session {
     #[must_use]
     pub fn log(&self, topic: &str, partition: i32) -> &[Record] {
         self.logs
-            .get(&(topic.to_string(), partition))
+            .get(topic)
+            .and_then(|partitions| partitions.get(&partition))
             .map_or(&[], Vec::as_slice)
     }
 
     /// Hold `values` in `topic`'s partition 0 for a consumer to fetch.
     #[must_use]
     pub fn with_records(mut self, topic: &str, values: &[&[u8]]) -> Self {
-        let log = self.logs.entry((topic.to_string(), 0)).or_default();
+        let log = self
+            .logs
+            .entry(topic.to_owned())
+            .or_default()
+            .entry(0)
+            .or_default();
         for value in values {
             let offset = i64::try_from(log.len()).unwrap_or(0);
             log.push(Record {

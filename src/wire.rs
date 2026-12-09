@@ -36,11 +36,12 @@ pub const MAX_MESSAGE: usize = 100 * 1024 * 1024;
 
 /// Kafka's own fields, read off codec's cursor.
 pub trait Kafka<'a> {
-    /// A nullable string: length -1 is `None`.
+    /// A nullable string: length -1 is `None`. Lent from the bytes read; a
+    /// caller that keeps it copies it.
     ///
     /// # Errors
     /// Past the end, or not UTF-8.
-    fn nullable_string(&mut self) -> Result<Option<String>>;
+    fn nullable_string(&mut self) -> Result<Option<&'a str>>;
 
     /// Nullable bytes: length -1 is `None`.
     ///
@@ -56,12 +57,12 @@ pub trait Kafka<'a> {
 }
 
 impl<'a> Kafka<'a> for Cursor<'a> {
-    fn nullable_string(&mut self) -> Result<Option<String>> {
+    fn nullable_string(&mut self) -> Result<Option<&'a str>> {
         let Ok(length) = usize::try_from(self.i16_be()?) else {
             return Ok(None);
         };
         str::from_utf8(self.take(length)?)
-            .map(|text| Some(text.to_owned()))
+            .map(Some)
             .map_err(|unread| protocol_error(format!("a string that is not UTF-8: {unread}")))
     }
 
@@ -94,6 +95,20 @@ pub(crate) fn prefix<T: TryFrom<usize>>(length: usize, field: &str) -> Result<T>
             "{field} of {length} is more than its length prefix holds"
         ))
     })
+}
+
+/// `bytes` over what `out` holds from `at` on: a length or a checksum
+/// known only once what it counts is written behind it.
+///
+/// # Errors
+/// Where `out` ends before `at` and the bytes after it.
+pub(crate) fn fill<const N: usize>(out: &mut [u8], at: usize, bytes: [u8; N]) -> Result<()> {
+    let place = out
+        .get_mut(at..)
+        .and_then(<[u8]>::first_chunk_mut::<N>)
+        .ok_or_else(|| protocol_error(format!("no room for {N} bytes at {at}")))?;
+    *place = bytes;
+    Ok(())
 }
 
 /// Kafka's own fields, written beside codec's writer: each length only
@@ -210,20 +225,20 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Vec<u8>>> {
 }
 
 /// The header of a request: api key, version, correlation id, client id,
-/// and the body after them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestHeader {
+/// and the body after them, the client id lent from the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestHeader<'a> {
     pub api_key: i16,
     pub api_version: i16,
     pub correlation: i32,
-    pub client: Option<String>,
+    pub client: Option<&'a str>,
 }
 
 /// Split a request message into its header and body.
 ///
 /// # Errors
 /// A message shorter than a header.
-pub fn read_request(message: &[u8]) -> Result<(RequestHeader, &[u8])> {
+pub fn read_request(message: &[u8]) -> Result<(RequestHeader<'_>, &[u8])> {
     let mut cursor = Cursor::new(message);
     let header = RequestHeader {
         api_key: cursor.i16_be()?,
@@ -269,7 +284,7 @@ mod tests {
                 api_key: API_PRODUCE,
                 api_version: 3,
                 correlation: 7,
-                client: Some("xmip".into())
+                client: Some("xmip")
             }
         );
         let mut cursor = Cursor::new(rest);
@@ -277,10 +292,7 @@ mod tests {
         assert_eq!(cursor.i16_be().expect("i16"), 300);
         assert_eq!(cursor.i32_be().expect("i32"), -70_000);
         assert_eq!(cursor.i64_be().expect("i64"), 1 << 40);
-        assert_eq!(
-            cursor.nullable_string().expect("s").as_deref(),
-            Some("orders")
-        );
+        assert_eq!(cursor.nullable_string().expect("s"), Some("orders"));
         assert_eq!(cursor.nullable_string().expect("null"), None);
         assert_eq!(cursor.nullable_bytes().expect("b"), Some(&b"bin"[..]));
         assert_eq!(cursor.nullable_bytes().expect("null"), None);

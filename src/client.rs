@@ -16,9 +16,11 @@ use transport::error::{Result, TransportError, classify, protocol_error};
 use transport::pool::{Pooled, alive};
 use transport::socket;
 
-use crate::records::{Entry, Record, decode_batches, encode_batch};
+use crate::records::{Entry, Record, batch_most, decode_batches, put_batch};
 use crate::security::{Duplex, Security};
-use crate::wire::{API_FETCH, API_METADATA, API_PRODUCE, Kafka, KafkaWrite, read_message, request};
+use crate::wire::{
+    API_FETCH, API_METADATA, API_PRODUCE, Kafka, KafkaWrite, fill, prefix, read_message, request,
+};
 
 /// The `acks` a produce asks for: -1, every in-sync replica has the record
 /// before the broker answers. The leader alone (1) loses an acknowledged
@@ -142,7 +144,8 @@ impl Client {
     /// Where the broker went away, or answered an error for the topic.
     pub fn metadata(&mut self, topic: &str) -> Result<TopicMetadata> {
         self.renewed()?;
-        let mut body = Vec::new();
+        // The count and the topic's length take 6 bytes.
+        let mut body = Vec::with_capacity(topic.len().saturating_add(6));
         body.count(1)?.nullable_string(Some(topic))?;
         let answer = self.call(API_METADATA, 1, &body)?;
         let mut reader = Cursor::new(&answer);
@@ -214,10 +217,11 @@ impl Client {
     /// record is longer than its length prefix holds.
     pub fn produce_entry(&mut self, topic: &str, partition: i32, entry: Entry<'_>) -> Result<i64> {
         self.renewed()?;
-        let batch = encode_batch(0, &[entry])?;
-        // The fields around the topic and the batch take 26 bytes.
+        let entries = [entry];
+        // The fields around the topic and the batch take 26 bytes. The batch
+        // is written in its place, behind an INT32 size filled in after it.
         let fields = topic.len().saturating_add(26);
-        let mut body = Vec::with_capacity(fields.saturating_add(batch.len()));
+        let mut body = Vec::with_capacity(fields.saturating_add(batch_most(&entries)));
         body.nullable_string(None)?
             .i16_be(ALL_IN_SYNC_REPLICAS)
             .i32_be(10_000)
@@ -225,7 +229,11 @@ impl Client {
             .nullable_string(Some(topic))?
             .count(1)?
             .i32_be(partition)
-            .nullable_bytes(Some(&batch))?;
+            .i32_be(0); // the batch's size, filled in below
+        let at = body.len();
+        put_batch(&mut body, 0, &entries)?;
+        let size: i32 = prefix(body.len().saturating_sub(at), "bytes")?;
+        fill(&mut body, at.saturating_sub(4), size.to_be_bytes())?;
         let answer = self.call(API_PRODUCE, 3, &body)?;
         let mut reader = Cursor::new(&answer);
         if reader.count()? == 0 {

@@ -32,7 +32,7 @@ impl Session {
             .nullable_string(None)?
             .i32_be(0);
         answer.count(topics.len())?;
-        for topic in &topics {
+        for topic in topics {
             answer
                 .i16_be(0)
                 .nullable_string(Some(topic))?
@@ -73,7 +73,7 @@ impl Session {
         for _ in 0..topics {
             let topic = reader.nullable_string()?.unwrap_or_default();
             let partitions = reader.count()?;
-            answer.nullable_string(Some(&topic))?.count(partitions)?;
+            answer.nullable_string(Some(topic))?.count(partitions)?;
             for _ in 0..partitions {
                 let partition = reader.i32_be()?;
                 let set = reader.nullable_bytes()?.unwrap_or(&[]);
@@ -81,7 +81,7 @@ impl Session {
                     answer.i32_be(partition).i16_be(code).i64_be(-1).i64_be(-1);
                     continue;
                 }
-                let base = self.append(&topic, partition, set, &mut first)?;
+                let base = self.append(topic, partition, set, &mut first)?;
                 answer.i32_be(partition).i16_be(0).i64_be(base).i64_be(-1);
             }
         }
@@ -106,12 +106,12 @@ impl Session {
         for _ in 0..topics {
             let topic = reader.nullable_string()?.unwrap_or_default();
             let partitions = reader.count()?;
-            answer.nullable_string(Some(&topic))?.count(partitions)?;
+            answer.nullable_string(Some(topic))?.count(partitions)?;
             for _ in 0..partitions {
                 let partition = reader.i32_be()?;
                 let offset = reader.i64_be()?;
                 reader.i32_be()?;
-                let log = self.logs.get(&(topic.clone(), partition));
+                let log = self.logs.get(topic).and_then(|held| held.get(&partition));
                 let high = log.map_or(0, |l| i64::try_from(l.len()).unwrap_or(0));
                 let set = match log {
                     Some(log) => self.served(log, offset)?,
@@ -120,7 +120,7 @@ impl Session {
                 answer.i32_be(partition).i16_be(0).i64_be(high).i64_be(high);
                 answer.count(0)?.nullable_bytes(Some(&set))?;
                 fetched = Some(Event::Fetched {
-                    topic: topic.clone(),
+                    topic: topic.to_owned(),
                     offset,
                 });
             }
@@ -155,7 +155,12 @@ impl Session {
         first: &mut Option<Taken>,
     ) -> Result<i64> {
         let records = decode_batches(set)?;
-        let log = self.logs.entry((topic.to_string(), partition)).or_default();
+        let partitions = match self.logs.get_mut(topic) {
+            Some(partitions) => partitions,
+            // The topic's first produce: its name is copied once, here.
+            None => self.logs.entry(topic.to_owned()).or_default(),
+        };
+        let log = partitions.entry(partition).or_default();
         let base = i64::try_from(log.len()).unwrap_or(0);
         for (offset, record) in (base..).zip(records) {
             let origin = format!("kafka://{}/{topic}/{partition}?offset={offset}", self.peer);
