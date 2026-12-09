@@ -83,11 +83,7 @@ fn a_published_event_arrives_as_the_same_event_in_either_mode() {
         let wire_event = KafkaEventRules
             .read(&carried(&record))
             .expect("a WireEvent");
-        assert_eq!(
-            wire_event.event().expect("an Xmip Event"),
-            event,
-            "{mode:?}"
-        );
+        assert_eq!(wire_event.event().expect("a Xmip Event"), event, "{mode:?}");
     }
     let _ = fs::remove_dir_all(&at);
 }
@@ -114,7 +110,7 @@ fn a_leader_that_refuses_is_retried_and_the_events_arrive_in_order() {
             let wire_event = KafkaEventRules
                 .read(&carried(&record))
                 .expect("a WireEvent");
-            wire_event.event().expect("an Xmip Event")
+            wire_event.event().expect("a Xmip Event")
         })
         .collect();
     assert_eq!(arrived, [first, second], "once each, in order");
