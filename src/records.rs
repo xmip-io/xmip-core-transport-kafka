@@ -15,6 +15,8 @@ use codec::varint::{unzigzag, zigzag};
 use codec::writer::ByteWriter;
 use transport::error::{Result, protocol_error};
 
+use crate::wire::prefix;
+
 /// A record header: its key and its value. A null value — length -1 on
 /// the wire — is read as an empty one.
 pub type Header = (String, Vec<u8>);
@@ -63,60 +65,69 @@ impl<'a> From<&'a Record> for Entry<'a> {
     }
 }
 
-/// `value` zig-zagged, as a record's fields carry a signed integer.
-fn signed(value: usize) -> u64 {
-    zigzag(i64::try_from(value).unwrap_or(i64::MAX))
+/// `value` zig-zagged, as a record's fields carry a signed integer: a
+/// length or a delta, `field` naming it.
+fn signed(value: usize, field: &str) -> Result<u64> {
+    Ok(zigzag(prefix(value, field)?))
 }
 
 /// One batch of `records`, key, value and headers each, starting at
 /// `base_offset`.
-#[must_use]
-pub fn encode_batch(base_offset: i64, records: &[Entry<'_>]) -> Vec<u8> {
-    let last = i32::try_from(records.len().saturating_sub(1)).unwrap_or(i32::MAX);
+///
+/// # Errors
+/// More records, or a longer batch, than its `INT32` prefix holds.
+pub fn encode_batch(base_offset: i64, records: &[Entry<'_>]) -> Result<Vec<u8>> {
+    let count: i32 = prefix(records.len(), "a batch's records")?;
     let mut body = Vec::new();
     body.i16_be(0) // attributes: no compression
-        .i32_be(last)
+        .i32_be((count - 1).max(0)) // the last offset delta
         .i64_be(0) // first timestamp
         .i64_be(0) // max timestamp
         .i64_be(-1) // producer id
         .i16_be(-1) // producer epoch
         .i32_be(-1) // base sequence
-        .i32_be(i32::try_from(records.len()).unwrap_or(i32::MAX));
-    for (i, entry) in records.iter().enumerate() {
+        .i32_be(count);
+    for (delta, entry) in records.iter().enumerate() {
         let mut record = vec![0u8]; // attributes
-        record.varint(zigzag(0)).varint(signed(i)); // timestamp and offset deltas
+        // The timestamp and offset deltas.
+        record
+            .varint(zigzag(0))
+            .varint(signed(delta, "an offset delta")?);
         for field in [entry.key, entry.value] {
             match field {
-                Some(bytes) => record.varint(signed(bytes.len())).bytes(bytes),
+                Some(bytes) => record
+                    .varint(signed(bytes.len(), "a key or a value")?)
+                    .bytes(bytes),
                 None => record.varint(zigzag(-1)),
             };
         }
-        record.varint(signed(entry.headers.len()));
+        record.varint(signed(entry.headers.len(), "a record's headers")?);
         for (key, value) in entry.headers {
             record
-                .varint(signed(key.len()))
+                .varint(signed(key.len(), "a header key")?)
                 .bytes(key.as_bytes())
-                .varint(signed(value.len()))
+                .varint(signed(value.len(), "a header value")?)
                 .bytes(value);
         }
-        body.varint(signed(record.len())).bytes(&record);
+        body.varint(signed(record.len(), "a record")?)
+            .bytes(&record);
     }
     let mut out = Vec::with_capacity(body.len() + 21);
     out.i64_be(base_offset)
-        .i32_be(i32::try_from(body.len() + 9).unwrap_or(i32::MAX))
+        .i32_be(prefix(body.len() + 9, "a batch")?)
         .i32_be(-1) // partition leader epoch
         .byte(2) // magic
         .u32_be(CRC_32_ISCSI.checksum(&body))
         .bytes(&body);
-    out
+    Ok(out)
 }
 
 /// Every record in `bytes`, one batch after another.
 ///
 /// # Errors
 /// A batch that breaks off, a magic that is not 2, a CRC that does not
-/// check, a record that runs past its length, or a header key that is not
-/// UTF-8.
+/// check, a record that runs past its length, a record whose offset is past
+/// what an `INT64` holds, or a header key that is not UTF-8.
 pub fn decode_batches(bytes: &[u8]) -> Result<Vec<Record>> {
     let mut records = Vec::new();
     let mut batches = Cursor::new(bytes);
@@ -144,11 +155,16 @@ pub fn decode_batches(bytes: &[u8]) -> Result<Vec<Record>> {
             record.skip(1)?; // attributes
             record.varint()?; // timestamp delta
             let offset_delta = unzigzag(record.varint()?);
+            let offset = base_offset.checked_add(offset_delta).ok_or_else(|| {
+                protocol_error(format!(
+                    "a record {offset_delta} from offset {base_offset}, past what an INT64 holds"
+                ))
+            })?;
             let key = field(&mut record)?;
             let value = field(&mut record)?;
             let headers = headers(&mut record)?;
             records.push(Record {
-                offset: base_offset + offset_delta,
+                offset,
                 key,
                 value,
                 headers,
@@ -197,7 +213,8 @@ mod tests {
                 Entry::new(None, Some(b"second\r\n\0")),
                 Entry::new(Some(b""), None),
             ],
-        );
+        )
+        .expect("encoded");
         let records = decode_batches(&batch).expect("decode");
         assert_eq!(records.len(), 3);
         assert_eq!(records[0].offset, 10);
@@ -208,7 +225,7 @@ mod tests {
         assert_eq!(records[2].key.as_deref(), Some(&b""[..]));
         assert_eq!(records[2].value, None);
         assert!(records.iter().all(|record| record.headers.is_empty()));
-        let third = encode_batch(13, &[Entry::new(None, Some(b"third"))]);
+        let third = encode_batch(13, &[Entry::new(None, Some(b"third"))]).expect("encoded");
         let two = [batch.clone(), third].concat();
         let records = decode_batches(&two).expect("decode two");
         assert_eq!(records.len(), 4);
@@ -230,12 +247,13 @@ mod tests {
                 Entry::new(None, Some(b"{}")).with_headers(&headers),
                 Entry::new(Some(b"k"), Some(b"bare")),
             ],
-        );
+        )
+        .expect("encoded");
         let records = decode_batches(&batch).expect("decode");
         assert_eq!(records[0].headers, headers);
         assert_eq!(records[0].value.as_deref(), Some(&b"{}"[..]));
         assert_eq!(records[1].headers, [] as [(String, Vec<u8>); 0]);
-        let again = encode_batch(5, &[Entry::from(&records[0])]);
+        let again = encode_batch(5, &[Entry::from(&records[0])]).expect("encoded");
         let read = decode_batches(&again).expect("again");
         assert_eq!(read[0].headers, headers, "a record written as it was read");
     }
@@ -272,16 +290,33 @@ mod tests {
 
     #[test]
     fn a_broken_batch_is_refused() {
-        let mut batch = encode_batch(0, &[Entry::new(None, Some(b"x"))]);
+        let one = || encode_batch(0, &[Entry::new(None, Some(b"x"))]).expect("encoded");
+        let mut batch = one();
         let last = batch.len() - 1;
         batch[last] ^= 0xff;
         assert!(decode_batches(&batch).is_err(), "CRC");
-        let mut batch = encode_batch(0, &[Entry::new(None, Some(b"x"))]);
+        let mut batch = one();
         batch[16] = 1;
         assert!(decode_batches(&batch).is_err(), "magic");
-        let batch = encode_batch(0, &[Entry::new(None, Some(b"x"))]);
+        let batch = one();
         let error = decode_batches(&batch[..batch.len() - 3]).expect_err("cut");
         assert!(error.message.contains("runs past"), "{}", error.message);
         assert!(!error.retryable);
+    }
+
+    #[test]
+    fn an_offset_past_what_an_int64_holds_is_refused() {
+        let last = Entry::new(None, Some(b"last"));
+        let batch = encode_batch(i64::MAX, &[last]).expect("encoded");
+        let read = decode_batches(&batch).expect("the last offset an INT64 holds");
+        assert_eq!(read[0].offset, i64::MAX);
+        let past = Entry::new(None, Some(b"past"));
+        let batch = encode_batch(i64::MAX, &[last, past]).expect("encoded");
+        let error = decode_batches(&batch).expect_err("i64::MAX + 1");
+        assert!(
+            error.message.contains("past what an INT64 holds"),
+            "{error}"
+        );
+        assert!(!error.retryable, "a broker that said it says it again");
     }
 }

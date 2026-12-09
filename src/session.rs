@@ -14,7 +14,8 @@
 
 mod log;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::io::{BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
@@ -61,10 +62,23 @@ pub struct Session {
     /// The gates a client logs in through, where it must.
     admission: Option<Admission>,
     logs: BTreeMap<(String, i32), Vec<Record>>,
-    pending: Vec<Taken>,
+    pending: VecDeque<Taken>,
     refusing: Option<(i16, u32)>,
     acks: Option<i16>,
     batch: Option<usize>,
+}
+
+/// The connection has no `Debug`; what a session is shown by is its ends,
+/// its channel and who logged in.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("peer", &self.peer)
+            .field("local", &self.local)
+            .field("channel", &self.channel)
+            .field("admission", &self.admission)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -123,7 +137,7 @@ impl Session {
             channel: transport::Channel::protected_if(protected),
             admission: None,
             logs: BTreeMap::new(),
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             refusing: None,
             acks: None,
             batch: None,
@@ -216,8 +230,8 @@ impl Session {
     /// Where the connection broke, or nothing arrived before the timeout.
     pub fn next_produce(&mut self) -> Result<Option<Taken>> {
         loop {
-            if !self.pending.is_empty() {
-                return Ok(Some(self.pending.remove(0)));
+            if let Some(arrived) = self.pending.pop_front() {
+                return Ok(Some(arrived));
             }
             match self.next_event()? {
                 Some(Event::Produced(arrived)) => return Ok(Some(arrived)),
@@ -243,6 +257,11 @@ impl Session {
             if let Some(Err(refused)) = self.admission.as_ref().map(|a| a.admits(header.api_key)) {
                 // Closed unanswered, as a broker closes a connection that
                 // skips its login or outlives its session.
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the refusal is what is told; a shutdown that fails finds the \
+                              connection already closed"
+                )]
                 let _ = self.socket.shutdown(Shutdown::Both);
                 return Err(refused);
             }
@@ -251,7 +270,7 @@ impl Session {
             let mut closing = None;
             let event = match header.api_key {
                 API_VERSIONS => {
-                    self.answer_versions(&mut answer);
+                    self.answer_versions(&mut answer)?;
                     None
                 }
                 API_SASL_HANDSHAKE | API_SASL_AUTHENTICATE => {
@@ -270,7 +289,7 @@ impl Session {
                     )));
                 }
             };
-            let bytes = response(header.correlation, &answer);
+            let bytes = response(header.correlation, &answer)?;
             let writer = self.connection.get_mut();
             writer
                 .write_all(&bytes)
@@ -280,6 +299,11 @@ impl Session {
                 .map_err(|e| classify("flushing a response", &e))?;
             if let Some(refused) = closing {
                 // Answered in words, then closed once the client has read it.
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the refusal is what is told; a close that fails finds the client \
+                              already gone"
+                )]
                 let _ = socket::finish(&self.socket);
                 return Err(refused);
             }
@@ -291,14 +315,15 @@ impl Session {
 
     /// `ApiVersions`: what this session serves, the login among it where
     /// it admits clients.
-    fn answer_versions(&self, answer: &mut Vec<u8>) {
+    fn answer_versions(&self, answer: &mut Vec<u8>) -> Result<()> {
         let served = [(API_PRODUCE, 3), (API_FETCH, 4), (API_METADATA, 1)];
         let sasl = [(API_SASL_HANDSHAKE, 1), (API_SASL_AUTHENTICATE, 1)];
         let login: &[(i16, i16)] = if self.admission.is_some() { &sasl } else { &[] };
-        answer.i16_be(0).count(served.len() + login.len());
+        answer.i16_be(0).count(served.len() + login.len())?;
         for (key, version) in served.iter().chain(login) {
             answer.i16_be(*key).i16_be(*version).i16_be(*version);
         }
+        Ok(())
     }
 
     /// `SaslHandshake` or `SaslAuthenticate`, through the admission where
@@ -312,7 +337,7 @@ impl Session {
         answer: &mut Vec<u8>,
     ) -> Result<Option<TransportError>> {
         let Some(admission) = self.admission.as_mut() else {
-            unadmitted(api_key, answer);
+            unadmitted(api_key, answer)?;
             return Ok(Some(TransportError::retryable(
                 "the client asked to log in by SASL, and this far end logs no client in",
             )));

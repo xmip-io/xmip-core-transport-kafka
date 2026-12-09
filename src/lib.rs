@@ -99,6 +99,7 @@ use transport::{Arrived, Directions, Pool, Transport};
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct KafkaTransport {
     bootstrap: String,
     topic: String,
@@ -224,8 +225,14 @@ impl Configured for KafkaTransport {
         let security = Security::read(env!("CARGO_PKG_NAME"), settings)?;
         let mut transport = Self::new(address, settings.text("topic")).secured_by(security);
         if let Some(partition) = settings.optional_integer("partition") {
-            // The declaration holds it within 31 bits.
-            transport = transport.on_partition(i32::try_from(partition).unwrap_or(0));
+            // The declaration holds it within 31 bits; configuration is
+            // refused in words, never by a panic.
+            let partition = i32::try_from(partition).map_err(|_| {
+                transport::TransportError::permanent(format!(
+                    "partition {partition} is past what Kafka numbers"
+                ))
+            })?;
+            transport = transport.on_partition(partition);
         }
         if let Some(offset) = settings.optional_integer("offset") {
             transport = transport.from_offset(offset);
@@ -299,7 +306,7 @@ impl Transport for KafkaTransport {
             "kafka://{}/{}/{}",
             self.bootstrap, self.topic, self.partition
         );
-        Ok(self.reading.hand_up(from, records, most, &origin))
+        self.reading.hand_up(from, records, most, &origin)
     }
 
     fn sending(&self) -> transport::Sending {

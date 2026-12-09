@@ -19,7 +19,6 @@
 //! (`xcore::latency::Rounds`).
 
 use std::assert_matches;
-use std::fs;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,7 +33,6 @@ use xcore::latency::{Rounds, spin};
 use xcore::processor_time::ProcessorTime;
 use xmip_core_transport_kafka::{Event, KafkaTransport};
 
-#[allow(dead_code)]
 #[path = "../event_wire/fixture.rs"]
 mod fixture;
 
@@ -121,7 +119,7 @@ fn an_event_reaches_the_far_end_within_a_millisecond_apart_from_load() {
     let mut forwarder = Forwarder::new(subscribed(&hub, &at), Mode::Binary, wire(&address));
     // The connection is opened once, before the rounds: what is measured
     // is an Event's way, not a connect.
-    let _ = hub.publish(published());
+    assert_eq!(hub.publish(published()), 1, "the subscription took it");
     let once = Retry::new(1, Duration::ZERO);
     assert_eq!(forwarder.pump(TIMEOUT, &[&once as &dyn Guard]).carried, 1);
     told.recv_timeout(TIMEOUT).expect("the first, produced");
@@ -146,7 +144,7 @@ fn an_event_reaches_the_far_end_within_a_millisecond_apart_from_load() {
         let event = published();
         let from = ProcessorTime::process();
         let sent = Instant::now();
-        let _ = hub.publish(event);
+        assert_eq!(hub.publish(event), 1, "the subscription took it");
         let (arrived, _) = told.recv_timeout(Duration::from_secs(5)).expect("produced");
         rounds.took.push(arrived - sent);
         rounds.worked.push(from.elapsed());
@@ -154,5 +152,4 @@ fn an_event_reaches_the_far_end_within_a_millisecond_apart_from_load() {
     }
     forwarding.join().expect("forwarded");
     rounds.hold("publish to the Kafka far end");
-    let _ = fs::remove_dir_all(&at);
 }

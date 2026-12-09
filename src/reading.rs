@@ -16,9 +16,11 @@
 //! again from its configured offset, every record not acknowledged among
 //! what it reads.
 
+use core::mem::DropGuard;
 use std::sync::{Arc, Mutex};
 
 use transport::contiguous::Contiguous;
+use transport::error::{Result, protocol_error};
 use transport::{Acknowledgement, Arrived, Headers, Verdict};
 use xcore::lock::Locked;
 
@@ -66,14 +68,17 @@ impl Reading {
     /// or below one already handed, at most `most`, each with its origin
     /// `{origin}?offset=N` and its acknowledgement. The mark moves past the
     /// last one handed, where it still stands at `from`.
-    #[must_use]
+    ///
+    /// # Errors
+    /// A record at the last offset an `INT64` holds: nothing is read past
+    /// it, and none is handed up.
     pub fn hand_up(
         &self,
         from: i64,
         records: Vec<Record>,
         most: usize,
         origin: &str,
-    ) -> Vec<Arrived> {
+    ) -> Result<Vec<Arrived>> {
         let mut before = from;
         let mut arrived = Vec::with_capacity(records.len().min(most));
         for record in records {
@@ -84,68 +89,55 @@ impl Reading {
             if offset < before {
                 continue;
             }
-            let pending = Pending {
-                reading: self.clone(),
-                before,
-                after: offset + 1,
-                told: false,
-            };
+            let after = offset.checked_add(1).ok_or_else(|| {
+                protocol_error(format!(
+                    "a record at offset {offset}, the last an INT64 holds: nothing is read past it"
+                ))
+            })?;
             arrived.push(
                 Arrived::whole(
                     format!("{origin}?offset={offset}"),
                     record.value.unwrap_or_default(),
-                    Acknowledgement::deferred(move |verdict| {
-                        pending.told(verdict);
-                        Ok(())
-                    }),
+                    self.acknowledgement(before, after),
                 )
                 .detected()
                 .with_headers(Headers::of("kafka").octets(record.headers)),
             );
-            before = offset + 1;
+            before = after;
         }
         let mut mark = self.mark.locked();
         if *mark == from {
             *mark = before;
         }
-        arrived
+        Ok(arrived)
+    }
+
+    /// The acknowledgement of the record from `before` to `after`: told, it
+    /// moves the cursor or the mark ([`Reading::told`]); dropped untold, the
+    /// record is fetched again, as a failed one is.
+    fn acknowledgement(&self, before: i64, after: i64) -> Acknowledgement {
+        let untold = DropGuard::new(self.clone(), move |reading: Self| reading.rewind(before));
+        Acknowledgement::deferred(move |verdict| {
+            DropGuard::dismiss(untold).told(verdict, before, after);
+            Ok(())
+        })
+    }
+
+    /// `Accepted` and `Refused` — a log has no place to reject a record
+    /// into — move the cursor from `before` past the record to `after`;
+    /// `Failed` fetches it again.
+    fn told(&self, verdict: Verdict, before: i64, after: i64) {
+        if verdict == Verdict::Failed {
+            self.rewind(before);
+        } else {
+            self.cursor.advance(&before, after);
+        }
     }
 
     /// Move the mark back to `to`, where it stands past it.
     fn rewind(&self, to: i64) {
         let mut mark = self.mark.locked();
         *mark = (*mark).min(to);
-    }
-}
-
-/// One record handed up and not yet told: where the record before it
-/// ended, and past it.
-struct Pending {
-    reading: Reading,
-    before: i64,
-    after: i64,
-    told: bool,
-}
-
-impl Pending {
-    /// `Accepted` and `Refused` — a log has no place to reject a record
-    /// into — move the cursor past the record; `Failed` fetches it again.
-    fn told(mut self, verdict: Verdict) {
-        self.told = true;
-        if verdict == Verdict::Failed {
-            self.reading.rewind(self.before);
-        } else {
-            self.reading.cursor.advance(&self.before, self.after);
-        }
-    }
-}
-
-impl Drop for Pending {
-    /// A record dropped untold is fetched again, as a failed one is.
-    fn drop(&mut self) {
-        if !self.told {
-            self.reading.rewind(self.before);
-        }
     }
 }
 
@@ -173,10 +165,18 @@ mod tests {
             .collect()
     }
 
+    /// What a fetch from `from` returning the records at `offsets` hands up,
+    /// at most `most`.
+    fn handed(reading: &Reading, from: i64, offsets: &[i64], most: usize) -> Vec<Arrived> {
+        reading
+            .hand_up(from, log(offsets), most, "kafka://b/t/0")
+            .expect("handed up")
+    }
+
     #[test]
     fn records_below_the_offset_asked_for_are_skipped() {
         let reading = Reading::new(2);
-        let arrived = reading.hand_up(2, log(&[0, 1, 2, 3]), 10, "kafka://b/t/0");
+        let arrived = handed(&reading, 2, &[0, 1, 2, 3], 10);
         assert_eq!(offsets(&arrived), ["2", "3"]);
         assert_eq!((reading.cursor(), reading.next()), (2, 4));
     }
@@ -188,7 +188,7 @@ mod tests {
         let mut seen = Vec::new();
         while reading.cursor() < 5 {
             let from = reading.next();
-            for one in reading.hand_up(from, log(&batch), 2, "o") {
+            for one in handed(&reading, from, &batch, 2) {
                 seen.push(one.taken().expect("taken").bytes);
             }
         }
@@ -199,8 +199,8 @@ mod tests {
     #[test]
     fn a_record_in_its_cycle_is_not_handed_up_again() {
         let reading = Reading::new(0);
-        let first = reading.hand_up(0, log(&[0, 1]), 10, "o");
-        let again = reading.hand_up(reading.next(), log(&[]), 10, "o");
+        let first = handed(&reading, 0, &[0, 1], 10);
+        let again = handed(&reading, reading.next(), &[], 10);
         assert!(
             again.is_empty(),
             "the next fetch reads past what is in flight"
@@ -216,27 +216,27 @@ mod tests {
     #[test]
     fn a_failed_record_and_those_after_it_are_fetched_again() {
         let reading = Reading::new(0);
-        let mut arrived = reading.hand_up(0, log(&[0, 1, 2]), 10, "o").into_iter();
+        let mut arrived = handed(&reading, 0, &[0, 1, 2], 10).into_iter();
         arrived.next().expect("0").taken().expect("taken");
         arrived.next().expect("1").failed().expect("told");
         assert_eq!((reading.cursor(), reading.next()), (1, 1));
         arrived.next().expect("2").taken().expect("taken");
         assert_eq!(reading.cursor(), 1, "never a skip past the failed record");
-        let again = reading.hand_up(1, log(&[0, 1, 2]), 10, "o");
+        let again = handed(&reading, 1, &[0, 1, 2], 10);
         assert_eq!(offsets(&again), ["1", "2"]);
     }
 
     #[test]
     fn a_record_dropped_untold_is_fetched_again() {
         let reading = Reading::new(0);
-        drop(reading.hand_up(0, log(&[0, 1]), 10, "o"));
+        drop(handed(&reading, 0, &[0, 1], 10));
         assert_eq!((reading.cursor(), reading.next()), (0, 0));
     }
 
     #[test]
     fn the_cursor_crosses_the_gaps_a_compacted_topic_leaves() {
         let reading = Reading::new(3);
-        let mut arrived = reading.hand_up(3, log(&[5, 8]), 10, "o").into_iter();
+        let mut arrived = handed(&reading, 3, &[5, 8], 10).into_iter();
         arrived.next().expect("5").taken().expect("taken");
         assert_eq!(reading.cursor(), 6);
         arrived
@@ -250,10 +250,25 @@ mod tests {
     #[test]
     fn a_mark_moved_back_during_a_fetch_is_kept() {
         let reading = Reading::new(0);
-        let first = reading.hand_up(0, log(&[0, 1]), 10, "o");
+        let first = handed(&reading, 0, &[0, 1], 10);
         let from = reading.next();
         drop(first);
-        assert_eq!(reading.hand_up(from, log(&[2]), 10, "o").len(), 1);
+        assert_eq!(handed(&reading, from, &[2], 10).len(), 1);
         assert_eq!(reading.next(), 0, "the failure's mark, not the fetch's");
+    }
+
+    #[test]
+    fn a_record_at_the_last_offset_an_int64_holds_is_refused_and_nothing_handed_up() {
+        let reading = Reading::new(i64::MAX - 1);
+        let error = reading
+            .hand_up(i64::MAX - 1, log(&[i64::MAX - 1, i64::MAX]), 10, "o")
+            .expect_err("nothing past i64::MAX");
+        assert!(error.message.contains("the last an INT64 holds"), "{error}");
+        assert!(!error.retryable);
+        assert_eq!(
+            (reading.cursor(), reading.next()),
+            (i64::MAX - 1, i64::MAX - 1),
+            "the record before it is fetched again"
+        );
     }
 }

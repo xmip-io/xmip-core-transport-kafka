@@ -128,7 +128,8 @@ impl Admission {
     /// answered.
     ///
     /// # Errors
-    /// Where the request cannot be read.
+    /// Where the request cannot be read, or a mechanism's name is longer
+    /// than its prefix holds.
     pub(crate) fn handshake(
         &mut self,
         body: &mut Cursor<'_>,
@@ -146,9 +147,9 @@ impl Admission {
         } else {
             UNSUPPORTED_SASL_MECHANISM
         };
-        answer.i16_be(error).count(offered.len());
+        answer.i16_be(error).count(offered.len())?;
         for name in &offered {
-            answer.nullable_string(Some(name));
+            answer.nullable_string(Some(name))?;
         }
         Ok(())
     }
@@ -160,34 +161,36 @@ impl Admission {
     /// no handshake, why: the connection closes once it is answered.
     ///
     /// # Errors
-    /// Where the request cannot be read.
+    /// Where the request cannot be read, or the answer's words or bytes are
+    /// longer than their prefix holds.
     pub(crate) fn authenticate(
         &mut self,
         body: &mut Cursor<'_>,
         answer: &mut Vec<u8>,
     ) -> Result<Option<TransportError>> {
-        let response = body.nullable_bytes()?.unwrap_or_default().to_vec();
-        let Some((mechanism, exchange)) = self.exchange.as_mut() else {
+        let response = body.nullable_bytes()?.unwrap_or_default();
+        let Some((mechanism, mut exchange)) = self.exchange.take() else {
             let why = "the client authenticated before a handshake named its mechanism";
-            answered(answer, ILLEGAL_SASL_STATE, Some(why), &[], 0);
+            answered(answer, ILLEGAL_SASL_STATE, Some(why), &[], 0)?;
             return Ok(Some(TransportError::retryable(why)));
         };
-        let mechanism = mechanism.clone();
-        match exchange.step(&response) {
+        match exchange.step(response) {
             Answer::Challenge(challenge) => {
-                answered(answer, 0, None, &challenge, 0);
+                self.exchange = Some((mechanism, exchange));
+                answered(answer, 0, None, &challenge, 0)?;
                 Ok(None)
             }
             Answer::Admitted { user, last } => {
-                self.exchange = None;
                 if let Some((before, _)) = self.logged_in.as_ref().filter(|(was, _)| *was != user) {
                     let why = format!(
                         "a session logs in again as the user it logged in as, {before}, and \
                          the client proved to be {user}"
                     );
-                    answered(answer, SASL_AUTHENTICATION_FAILED, Some(&why), &[], 0);
+                    answered(answer, SASL_AUTHENTICATION_FAILED, Some(&why), &[], 0)?;
                     return Ok(Some(TransportError::retryable(why)));
                 }
+                // A lifetime past what the answer's milliseconds or the
+                // clock's nanoseconds hold is the most they hold: a ceiling.
                 let lifetime = self.lifetime.map_or(0, |lasting| {
                     i64::try_from(lasting.as_millis()).unwrap_or(i64::MAX)
                 });
@@ -196,16 +199,15 @@ impl Admission {
                     self.clock.monotonic_nanos().saturating_add(nanos)
                 });
                 self.logged_in = Some((user, mechanism));
-                answered(answer, 0, None, &last, lifetime);
+                answered(answer, 0, None, &last, lifetime)?;
                 Ok(None)
             }
             refused => {
-                self.exchange = None;
                 let why = match refused {
                     Answer::Refused(why) => why,
                     _ => format!("the gates answered {mechanism} as this far end cannot"),
                 };
-                answered(answer, SASL_AUTHENTICATION_FAILED, Some(&why), &[], 0);
+                answered(answer, SASL_AUTHENTICATION_FAILED, Some(&why), &[], 0)?;
                 Ok(Some(TransportError::retryable(format!(
                     "the client's login by {mechanism} was refused: {why}"
                 ))))
@@ -217,21 +219,35 @@ impl Admission {
 /// A far end that admits no SASL login: a handshake or an authenticate
 /// answered as a broker's `PLAINTEXT` or `SSL` listener answers one, its
 /// state illegal, so the client says so in words.
-pub(crate) fn unadmitted(api_key: i16, answer: &mut Vec<u8>) {
+///
+/// # Errors
+/// An answer longer than its prefix holds, which its fixed words never are.
+pub(crate) fn unadmitted(api_key: i16, answer: &mut Vec<u8>) -> Result<()> {
     if api_key == API_SASL_HANDSHAKE {
-        answer.i16_be(ILLEGAL_SASL_STATE).count(0);
+        answer.i16_be(ILLEGAL_SASL_STATE).count(0)?;
+        Ok(())
     } else {
         let why = "the listener logs no client in by SASL";
-        answered(answer, ILLEGAL_SASL_STATE, Some(why), &[], 0);
+        answered(answer, ILLEGAL_SASL_STATE, Some(why), &[], 0)
     }
 }
 
 /// A `SaslAuthenticate` v1 answer: its error, its message, the server's
 /// bytes and the session's lifetime in milliseconds.
-fn answered(answer: &mut Vec<u8>, error: i16, message: Option<&str>, bytes: &[u8], lifetime: i64) {
+///
+/// # Errors
+/// Words or bytes longer than their prefix holds.
+fn answered(
+    answer: &mut Vec<u8>,
+    error: i16,
+    message: Option<&str>,
+    bytes: &[u8],
+    lifetime: i64,
+) -> Result<()> {
     answer
         .i16_be(error)
-        .nullable_string(message)
-        .nullable_bytes(Some(bytes))
+        .nullable_string(message)?
+        .nullable_bytes(Some(bytes))?
         .i64_be(lifetime);
+    Ok(())
 }

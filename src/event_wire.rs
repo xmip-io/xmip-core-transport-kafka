@@ -111,6 +111,7 @@ impl Topic {
 }
 
 /// The Kafka wire: each Party's topic, and the connections kept to each.
+#[derive(Debug)]
 pub struct EventWire {
     topics: BTreeMap<PartyId, Topic>,
     timeout: Option<Duration>,
@@ -192,19 +193,21 @@ pub fn headers(carried: &Carried) -> Vec<Header> {
 
 /// What `record` carries, for [`KafkaEventRules`] to read a `WireEvent` from:
 /// its `content-type` header as the content type, every other header as
-/// text, its value as the body.
+/// text, its value as the body. The record is taken: its value and its
+/// headers become the event's.
 #[must_use]
-pub fn carried(record: &Record) -> Carried {
+pub fn carried(record: Record) -> Carried {
     let mut carried = Carried {
-        body: record.value.clone().unwrap_or_default(),
+        body: record.value.unwrap_or_default(),
         ..Carried::default()
     };
-    for (name, value) in &record.headers {
-        let text = String::from_utf8_lossy(value).into_owned();
+    for (name, value) in record.headers {
+        let text = String::from_utf8(value)
+            .unwrap_or_else(|unread| String::from_utf8_lossy(unread.as_bytes()).into_owned());
         if name == CONTENT_TYPE {
             carried.content_type = Some(text);
         } else {
-            carried.headers.push((name.clone(), text));
+            carried.headers.push((name, text));
         }
     }
     carried
@@ -235,14 +238,14 @@ mod tests {
             value: Some(carried.body.clone()),
             headers,
         };
-        assert_eq!(super::carried(&record), carried);
+        assert_eq!(super::carried(record), carried);
         let bare = Record {
             offset: 0,
             key: None,
             value: None,
             headers: Vec::new(),
         };
-        assert_eq!(super::carried(&bare), Carried::default());
+        assert_eq!(super::carried(bare), Carried::default());
     }
 
     #[test]
