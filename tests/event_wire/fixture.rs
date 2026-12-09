@@ -61,7 +61,7 @@ pub fn published() -> Event {
         Stage::Send,
         Outcome::Failure,
         format!(
-            "{}/send/billing",
+            "{}/SendPort/billing",
             configure::fixture::test_cluster().node_scope(0)
         ),
     )
