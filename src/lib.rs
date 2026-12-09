@@ -1,4 +1,12 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "a Party's bytes are read checked; a test indexes what it built"
+    )
+)]
 
 //! Streams that arrive as Kafka records. One record is one Stream, the
 //! topic, partition and offset kept beside it.
@@ -154,7 +162,7 @@ impl KafkaTransport {
 
     /// Start reading from this offset rather than the beginning.
     #[must_use]
-    pub fn from_offset(self, offset: i64) -> Self {
+    pub fn reading_from(self, offset: i64) -> Self {
         self.reading.set(offset);
         self
     }
@@ -205,6 +213,28 @@ impl KafkaTransport {
         let named = Target::under(Self::SCHEMES, target);
         destination::on_server(target, named, (&self.bootstrap, &self.topic))
     }
+
+    /// The one send: one record on the target's topic, under `key` where
+    /// there is one, on the connection kept for its broker.
+    fn produce(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
+        let (broker, topic) = self.resolve(target);
+        self.producers.exchange(
+            broker,
+            || Client::secured(broker, &self.client, self.timeout, &self.security),
+            |client| {
+                client
+                    .produce(topic, self.partition, key.map(str::as_bytes), bytes)
+                    .map(|_| ())
+            },
+        )
+    }
+
+    /// Both ends on this machine: an ephemeral local port, the loopback
+    /// timeout, one topic called `probe`.
+    #[must_use]
+    pub fn loopback() -> Self {
+        Self::new("127.0.0.1:0", "probe").timing_out_after(LOOPBACK_TIMEOUT)
+    }
 }
 
 #[cfg(feature = "default")]
@@ -225,8 +255,10 @@ impl Configured for KafkaTransport {
         let security = Security::read(env!("CARGO_PKG_NAME"), settings)?;
         let mut transport = Self::new(address, settings.text("topic")).secured_by(security);
         if let Some(partition) = settings.optional_integer("partition") {
-            // The declaration holds it within 31 bits; configuration is
-            // refused in words, never by a panic.
+            #[expect(
+                clippy::map_err_ignore,
+                reason = "configuration is refused in words, the partition named, never a panic"
+            )]
             let partition = i32::try_from(partition).map_err(|_| {
                 transport::TransportError::permanent(format!(
                     "partition {partition} is past what Kafka numbers"
@@ -235,7 +267,7 @@ impl Configured for KafkaTransport {
             transport = transport.on_partition(partition);
         }
         if let Some(offset) = settings.optional_integer("offset") {
-            transport = transport.from_offset(offset);
+            transport = transport.reading_from(offset);
         }
         Ok(transport)
     }
@@ -322,34 +354,6 @@ impl Transport for KafkaTransport {
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
         self.produce(target, bytes, outgoing.key())
-    }
-}
-
-#[cfg(feature = "default")]
-impl KafkaTransport {
-    /// The one send: one record on the target's topic, under `key` where
-    /// there is one, on the connection kept for its broker.
-    fn produce(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
-        let (broker, topic) = self.resolve(target);
-        self.producers.exchange(
-            broker,
-            || Client::secured(broker, &self.client, self.timeout, &self.security),
-            |client| {
-                client
-                    .produce(topic, self.partition, key.map(str::as_bytes), bytes)
-                    .map(|_| ())
-            },
-        )
-    }
-}
-
-#[cfg(feature = "default")]
-impl KafkaTransport {
-    /// Both ends on this machine: an ephemeral local port, the loopback
-    /// timeout, one topic called `probe`.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "probe").timing_out_after(LOOPBACK_TIMEOUT)
     }
 }
 
@@ -474,7 +478,7 @@ mod tests {
         let two = session.next_produce().expect("second").expect("a record");
         assert_eq!(two.bytes, b"second\r\n\0");
         assert!(two.origin_uri.ends_with("?offset=1"));
-        assert!(session.next_produce().expect("closed").is_none());
+        assert_matches!(session.next_produce().expect("closed"), None);
         let (metadata, first, second, fetched) =
             producer.join().expect("thread").expect("producing");
         assert_eq!(metadata.partitions, [0]);
@@ -491,7 +495,7 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let near = std::thread::spawn(move || {
             let near = KafkaTransport::new(address.clone(), "orders")
-                .from_offset(1)
+                .reading_from(1)
                 .timing_out_after(secs(2));
             near.send(&format!("kafka://{address}/orders"), b"produced")?;
             let mut arrived = near.receive()?.into_iter();
@@ -567,7 +571,7 @@ mod tests {
         let far_end = KafkaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let near = KafkaTransport::new(address, "orders")
-            .from_offset(2)
+            .reading_from(2)
             .timing_out_after(secs(2));
         std::thread::scope(|scope| {
             let receiver = scope.spawn(|| {
@@ -663,9 +667,8 @@ mod tests {
         const SENDS: usize = 1000;
         let far_end = KafkaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(5));
         let (listener, address) = far_end.bind().expect("binding");
-        let near =
-            std::sync::Arc::new(KafkaTransport::new(address, "orders").timing_out_after(secs(5)));
-        let sending = std::sync::Arc::clone(&near);
+        let near = Arc::new(KafkaTransport::new(address, "orders").timing_out_after(secs(5)));
+        let sending = Arc::clone(&near);
         let sender = std::thread::spawn(move || {
             for n in 0..SENDS {
                 sending.send("orders", n.to_string().as_bytes())?;
@@ -693,8 +696,8 @@ mod tests {
         assert_eq!(arrived.bytes, b"record");
         assert!(arrived.origin_uri.starts_with("kafka://127.0.0.1:"));
         assert!(arrived.origin_uri.ends_with("/probe/0?offset=0"));
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
     }
 
     #[test]

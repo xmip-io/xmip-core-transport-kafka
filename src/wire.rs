@@ -60,9 +60,9 @@ impl<'a> Kafka<'a> for Cursor<'a> {
         let Ok(length) = usize::try_from(self.i16_be()?) else {
             return Ok(None);
         };
-        String::from_utf8(self.take(length)?.to_vec())
-            .map(Some)
-            .map_err(|_| protocol_error("a string that is not UTF-8"))
+        str::from_utf8(self.take(length)?)
+            .map(|text| Some(text.to_owned()))
+            .map_err(|unread| protocol_error(format!("a string that is not UTF-8: {unread}")))
     }
 
     fn nullable_bytes(&mut self) -> Result<Option<&'a [u8]>> {
@@ -83,6 +83,11 @@ impl<'a> Kafka<'a> for Cursor<'a> {
 ///
 /// # Errors
 /// Where `length` is more than `T` holds.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the length did not fit, which the message says \
+              with the length"
+)]
 pub(crate) fn prefix<T: TryFrom<usize>>(length: usize, field: &str) -> Result<T> {
     T::try_from(length).map_err(|_| {
         protocol_error(format!(
@@ -148,14 +153,15 @@ pub fn request(
     client: &str,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    let mut header = Vec::new();
-    header
-        .i16_be(api_key)
+    // Key, version and correlation (8 bytes), the client id's length (2) and
+    // the id.
+    let mut out = sized(client.len().saturating_add(10), body)?;
+    out.i16_be(api_key)
         .i16_be(api_version)
         .i32_be(correlation)
         .nullable_string(Some(client))?
         .bytes(body);
-    frame(&header)
+    Ok(out)
 }
 
 /// A response: the size, the correlation id, and `body`.
@@ -163,16 +169,21 @@ pub fn request(
 /// # Errors
 /// A response longer than its `INT32` size.
 pub fn response(correlation: i32, body: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = sized(4, body)?;
     out.i32_be(correlation).bytes(body);
-    frame(&out)
+    Ok(out)
 }
 
-/// `message` behind its size.
-fn frame(message: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(message.len() + 4);
-    out.i32_be(prefix(message.len(), "a message")?)
-        .bytes(message);
+/// One buffer for a message of `header` bytes and `body`, its size written
+/// first, so that the body is copied once.
+///
+/// # Errors
+/// A message longer than its `INT32` size.
+fn sized(header: usize, body: &[u8]) -> Result<Vec<u8>> {
+    // Past what a usize holds is past what the prefix does.
+    let size = header.saturating_add(body.len());
+    let mut out = Vec::with_capacity(size.saturating_add(4));
+    out.i32_be(prefix(size, "a message")?);
     Ok(out)
 }
 
@@ -186,8 +197,14 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Vec<u8>>> {
     let Some(size) = net::read::header::<4>(reader, "a message size")? else {
         return Ok(None);
     };
-    let size = usize::try_from(i32::from_be_bytes(size))
-        .map_err(|_| protocol_error("a negative message size"))?;
+    let size = i32::from_be_bytes(size);
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the size did not fit, which the message says \
+                  with the size"
+    )]
+    let size = usize::try_from(size)
+        .map_err(|_| protocol_error(format!("a negative message size, {size}")))?;
     net::ceiling::within(size, MAX_MESSAGE, "Xmip reads in one message")?;
     Ok(Some(net::read::exact(reader, size, "a message")?))
 }
@@ -219,6 +236,8 @@ pub fn read_request(message: &[u8]) -> Result<(RequestHeader, &[u8])> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     /// Every primitive and every one of Kafka's own fields, written.
@@ -275,9 +294,9 @@ mod tests {
             .expect("read")
             .expect("one");
         assert_eq!(Cursor::new(&message).i32_be().expect("correlation"), 7);
-        assert!(read_message(&mut &[][..]).expect("closed").is_none());
-        assert!(read_message(&mut &[0, 0, 0, 5, 1][..]).is_err(), "short");
-        assert!(read_message(&mut &[0x7f, 0, 0, 0][..]).is_err(), "too big");
+        assert_matches!(read_message(&mut &[][..]).expect("closed"), None);
+        assert_matches!(read_message(&mut &[0, 0, 0, 5, 1][..]), Err(_), "short");
+        assert_matches!(read_message(&mut &[0x7f, 0, 0, 0][..]), Err(_), "too big");
     }
 
     #[test]

@@ -64,7 +64,8 @@ impl Rules for KafkaEventRules {
 pub struct Topic {
     /// The broker, `host:port`, that leads the partition.
     pub broker: String,
-    pub topic: String,
+    /// The topic's name.
+    pub name: String,
     pub partition: i32,
     /// The `client.id` the producer presents.
     pub client: String,
@@ -80,7 +81,7 @@ impl Topic {
     pub fn new(broker: impl Into<String>, topic: impl Into<String>) -> Self {
         Self {
             broker: broker.into(),
-            topic: topic.into(),
+            name: topic.into(),
             partition: 0,
             client: "xmip".to_string(),
             security: Arc::new(Security::plain(env!("CARGO_PKG_NAME"))),
@@ -168,7 +169,7 @@ impl Wire for EventWire {
                 |client| {
                     let entry = Entry::new(None, Some(&carried.body)).with_headers(&headers);
                     client
-                        .produce_entry(&topic.topic, topic.partition, entry)
+                        .produce_entry(&topic.name, topic.partition, entry)
                         .map(|_| ())
                 },
             )
@@ -202,8 +203,7 @@ pub fn carried(record: Record) -> Carried {
         ..Carried::default()
     };
     for (name, value) in record.headers {
-        let text = String::from_utf8(value)
-            .unwrap_or_else(|unread| String::from_utf8_lossy(unread.as_bytes()).into_owned());
+        let text = String::from_utf8_lossy_owned(value);
         if name == CONTENT_TYPE {
             carried.content_type = Some(text);
         } else {

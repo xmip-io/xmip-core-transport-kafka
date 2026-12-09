@@ -63,13 +63,13 @@ impl Session {
         let topics = reader.count()?;
         answer.count(topics)?;
         let mut first = None;
-        let refused = match self.refusing {
-            Some((code, times)) if times > 0 => {
-                self.refusing = Some((code, times - 1));
-                Some(code)
-            }
-            _ => None,
-        };
+        let mut refused = None;
+        if let Some((code, times)) = self.refusing
+            && let Some(left) = times.checked_sub(1)
+        {
+            self.refusing = Some((code, left));
+            refused = Some(code);
+        }
         for _ in 0..topics {
             let topic = reader.nullable_string()?.unwrap_or_default();
             let partitions = reader.count()?;
@@ -132,8 +132,13 @@ impl Session {
     /// [`Session::in_batches`], from the start of the batch that holds it.
     fn served(&self, log: &[Record], offset: i64) -> Result<Vec<u8>> {
         let asked = usize::try_from(offset).unwrap_or(0).min(log.len());
-        let from = self.batch.map_or(asked, |size| asked - asked % size.max(1));
-        let records: Vec<Entry<'_>> = log[from..].iter().map(Entry::from).collect();
+        // A remainder is never more than what it divides: nothing saturates.
+        let from = self
+            .batch
+            .and_then(|size| asked.checked_rem(size))
+            .map_or(asked, |into| asked.saturating_sub(into));
+        let held = log.get(from..).unwrap_or_default();
+        let records: Vec<Entry<'_>> = held.iter().map(Entry::from).collect();
         if records.is_empty() {
             return Ok(Vec::new());
         }

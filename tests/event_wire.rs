@@ -5,6 +5,7 @@
 //! example. How near real time it is (the owner, 2026-09-26) is held in
 //! the module's timing program, `tests/measured`.
 
+use std::assert_matches;
 use std::time::Duration;
 
 use event::Event;
@@ -15,6 +16,8 @@ use retry::Retry;
 use xcluster::delivery::forward::Forwarder;
 use xmip_core_transport_kafka::event_wire::{KafkaEventRules, carried};
 
+// A test's own, so a helper's expect is read as a test's.
+#[cfg(test)]
 #[path = "event_wire/fixture.rs"]
 mod fixture;
 
@@ -51,7 +54,7 @@ fn the_kafka_binary_example_reads() {
                 .collect(),
             ..carried.clone()
         };
-        assert!(KafkaEventRules.read(&renamed).is_err(), "{other}");
+        assert_matches!(KafkaEventRules.read(&renamed), Err(_), "{other}");
     }
 }
 

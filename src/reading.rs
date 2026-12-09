@@ -109,6 +109,7 @@ impl Reading {
         if *mark == from {
             *mark = before;
         }
+        drop(mark);
         Ok(arrived)
     }
 

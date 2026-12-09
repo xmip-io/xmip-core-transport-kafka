@@ -89,7 +89,11 @@ impl Session {
     pub fn accept(listener: &TcpListener, timeout: Option<Duration>) -> Result<Self> {
         let (stream, peer) = socket::accept_tcp(listener, timeout)?;
         let beneath = beneath(&stream, peer)?;
-        Ok(Self::over(Box::new(stream), beneath, false))
+        Ok(Self::over(
+            Box::new(stream),
+            beneath,
+            transport::Channel::clear(),
+        ))
     }
 
     /// Accept one client on `listener` in TLS, answered through `guard`,
@@ -113,15 +117,15 @@ impl Session {
             .conn
             .negotiated_key_exchange_group()
             .map(|group| format!("{:?}", group.name()));
-        let mut session = Self::over(Box::new(guarded), beneath, true);
+        let mut session = Self::over(Box::new(guarded), beneath, transport::Channel::protected());
         session.observed = observed;
         session.key_exchange = key_exchange;
         Ok(session)
     }
 
-    /// A session over `connection`, what is [`Beneath`] it, TLS protecting it
-    /// where `protected` says.
-    fn over(connection: Box<dyn Duplex>, beneath: Beneath, protected: bool) -> Self {
+    /// A session over `connection`, what is [`Beneath`] it, on `channel`:
+    /// TLS protecting it, or clear.
+    fn over(connection: Box<dyn Duplex>, beneath: Beneath, channel: transport::Channel) -> Self {
         let Beneath {
             socket,
             peer,
@@ -134,7 +138,7 @@ impl Session {
             local,
             observed: Vec::new(),
             key_exchange: None,
-            channel: transport::Channel::protected_if(protected),
+            channel,
             admission: None,
             logs: BTreeMap::new(),
             pending: VecDeque::new(),
@@ -319,8 +323,9 @@ impl Session {
         let served = [(API_PRODUCE, 3), (API_FETCH, 4), (API_METADATA, 1)];
         let sasl = [(API_SASL_HANDSHAKE, 1), (API_SASL_AUTHENTICATE, 1)];
         let login: &[(i16, i16)] = if self.admission.is_some() { &sasl } else { &[] };
-        answer.i16_be(0).count(served.len() + login.len())?;
-        for (key, version) in served.iter().chain(login) {
+        let listed = served.iter().chain(login);
+        answer.i16_be(0).count(listed.clone().count())?;
+        for (key, version) in listed {
             answer.i16_be(*key).i16_be(*version).i16_be(*version);
         }
         Ok(())

@@ -73,7 +73,12 @@ impl Client {
                 Step::Send(said) => (answered, lifetime) = self.step(sasl, said.bytes())?,
                 Step::Done => {
                     self.renew_at = (lifetime > 0).then(|| {
-                        let lifetime = i128::from(lifetime) * 1_000_000 * RENEW_AT_PERCENT / 100;
+                        // An INT64 of milliseconds, in nanoseconds and times the
+                        // percent, stays far inside an i128: nothing saturates.
+                        let lifetime = i128::from(lifetime)
+                            .saturating_mul(1_000_000)
+                            .saturating_mul(RENEW_AT_PERCENT)
+                            .div_euclid(100);
                         self.security
                             .clock
                             .monotonic_nanos()

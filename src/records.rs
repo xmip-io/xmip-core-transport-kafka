@@ -80,7 +80,7 @@ pub fn encode_batch(base_offset: i64, records: &[Entry<'_>]) -> Result<Vec<u8>> 
     let count: i32 = prefix(records.len(), "a batch's records")?;
     let mut body = Vec::new();
     body.i16_be(0) // attributes: no compression
-        .i32_be((count - 1).max(0)) // the last offset delta
+        .i32_be(count.saturating_sub(1).max(0)) // the last offset delta
         .i64_be(0) // first timestamp
         .i64_be(0) // max timestamp
         .i64_be(-1) // producer id
@@ -112,9 +112,12 @@ pub fn encode_batch(base_offset: i64, records: &[Entry<'_>]) -> Result<Vec<u8>> 
         body.varint(signed(record.len(), "a record")?)
             .bytes(&record);
     }
-    let mut out = Vec::with_capacity(body.len() + 21);
+    // The batch's length counts the epoch, the magic and the CRC (9 bytes)
+    // before the body; past what a usize holds is past what its prefix does.
+    let length = body.len().saturating_add(9);
+    let mut out = Vec::with_capacity(length.saturating_add(12));
     out.i64_be(base_offset)
-        .i32_be(prefix(body.len() + 9, "a batch")?)
+        .i32_be(prefix(length, "a batch")?)
         .i32_be(-1) // partition leader epoch
         .byte(2) // magic
         .u32_be(CRC_32_ISCSI.checksum(&body))
@@ -128,6 +131,10 @@ pub fn encode_batch(base_offset: i64, records: &[Entry<'_>]) -> Result<Vec<u8>> 
 /// A batch that breaks off, a magic that is not 2, a CRC that does not
 /// check, a record that runs past its length, a record whose offset is past
 /// what an `INT64` holds, or a header key that is not UTF-8.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that a length was negative, which the message says"
+)]
 pub fn decode_batches(bytes: &[u8]) -> Result<Vec<Record>> {
     let mut records = Vec::new();
     let mut batches = Cursor::new(bytes);
@@ -193,8 +200,9 @@ fn headers(record: &mut Cursor<'_>) -> Result<Vec<Header>> {
     let mut headers = Vec::with_capacity(count.min(64));
     for _ in 0..count {
         let key = field(record)?.unwrap_or_default();
-        let key = String::from_utf8(key)
-            .map_err(|_| protocol_error("a record header key that is not UTF-8"))?;
+        let key = String::from_utf8(key).map_err(|unread| {
+            protocol_error(format!("a record header key that is not UTF-8: {unread}"))
+        })?;
         headers.push((key, field(record)?.unwrap_or_default()));
     }
     Ok(headers)
@@ -202,6 +210,8 @@ fn headers(record: &mut Cursor<'_>) -> Result<Vec<Header>> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -226,7 +236,7 @@ mod tests {
         assert_eq!(records[2].value, None);
         assert!(records.iter().all(|record| record.headers.is_empty()));
         let third = encode_batch(13, &[Entry::new(None, Some(b"third"))]).expect("encoded");
-        let two = [batch.clone(), third].concat();
+        let two = [batch, third].concat();
         let records = decode_batches(&two).expect("decode two");
         assert_eq!(records.len(), 4);
         assert_eq!(records[3].offset, 13);
@@ -281,7 +291,7 @@ mod tests {
             .varint(zigzag(1))
             .bytes(&[0xff])
             .varint(zigzag(0));
-        assert!(headers(&mut Cursor::new(&binary_key)).is_err(), "not UTF-8");
+        assert_matches!(headers(&mut Cursor::new(&binary_key)), Err(_), "not UTF-8");
         assert_eq!(
             headers(&mut Cursor::new(&[])).expect("none"),
             [] as [(String, Vec<u8>); 0]
@@ -294,10 +304,10 @@ mod tests {
         let mut batch = one();
         let last = batch.len() - 1;
         batch[last] ^= 0xff;
-        assert!(decode_batches(&batch).is_err(), "CRC");
+        assert_matches!(decode_batches(&batch), Err(_), "CRC");
         let mut batch = one();
         batch[16] = 1;
-        assert!(decode_batches(&batch).is_err(), "magic");
+        assert_matches!(decode_batches(&batch), Err(_), "magic");
         let batch = one();
         let error = decode_batches(&batch[..batch.len() - 3]).expect_err("cut");
         assert!(error.message.contains("runs past"), "{}", error.message);

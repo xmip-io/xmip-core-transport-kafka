@@ -215,7 +215,9 @@ impl Client {
     pub fn produce_entry(&mut self, topic: &str, partition: i32, entry: Entry<'_>) -> Result<i64> {
         self.renewed()?;
         let batch = encode_batch(0, &[entry])?;
-        let mut body = Vec::new();
+        // The fields around the topic and the batch take 26 bytes.
+        let fields = topic.len().saturating_add(26);
+        let mut body = Vec::with_capacity(fields.saturating_add(batch.len()));
         body.nullable_string(None)?
             .i16_be(ALL_IN_SYNC_REPLICAS)
             .i32_be(10_000)
@@ -248,7 +250,8 @@ impl Client {
     /// Where the broker went away or answered an error.
     pub fn fetch(&mut self, topic: &str, partition: i32, offset: i64) -> Result<Vec<Record>> {
         self.renewed()?;
-        let mut body = Vec::new();
+        // The fields around the topic take 43 bytes.
+        let mut body = Vec::with_capacity(topic.len().saturating_add(43));
         body.i32_be(-1)
             .i32_be(100)
             .i32_be(1)
