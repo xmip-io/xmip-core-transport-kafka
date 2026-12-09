@@ -400,13 +400,13 @@ mod tests {
 
     #[test]
     fn kafka_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(KafkaTransport::SETTINGS.problems(), [] as [String; 0]);
+        use xcore::settings::{Given, given};
+        KafkaTransport::SETTINGS.assert_sound();
         let given = [
-            ("topic".to_string(), Given::Text("orders".to_string())),
+            given("topic", "orders"),
             ("partition".to_string(), Given::Integer(3)),
             ("offset".to_string(), Given::Integer(41)),
-            ("timeout".to_string(), Given::Text("5s".to_string())),
+            given("timeout", "5s"),
         ];
         let built = KafkaTransport::open("broker:9092", Applies::Receive, &given).expect("built");
         assert_eq!(
@@ -423,15 +423,12 @@ mod tests {
 
     #[test]
     fn a_send_location_produces_to_its_topic_and_a_target_naming_another_wins() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let far_end = KafkaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let location = format!("kafka://{address}");
         let near = std::thread::spawn(move || {
-            let given = [
-                ("topic".to_string(), Given::Text("orders".to_string())),
-                ("timeout".to_string(), Given::Text("2s".to_string())),
-            ];
+            let given = [given("topic", "orders"), given("timeout", "2s")];
             let near = KafkaTransport::open(&location, Applies::Send, &given)?;
             near.send(KafkaTransport::own_target(&location), b"own")?;
             near.send("invoices", b"other")
