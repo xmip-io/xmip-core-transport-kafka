@@ -18,7 +18,7 @@ use transport::admit::Admit;
 use transport::secured::Kept;
 use transport::{Configured, Form, Frame, Transport};
 use xcore::clock::Stepped;
-use xcore::settings::{Applies, Given};
+use xcore::settings::{Applies, given};
 use xcore::{Clock, PartyId, SecretKind};
 use xmip_core_transport_kafka::event_wire::{EventWire, Topic};
 use xmip_core_transport_kafka::{
@@ -283,20 +283,15 @@ fn what_cannot_be_presented_is_refused_as_the_node_starts() {
         .expect_err("for no user");
     assert!(own.message.contains("\"user\""), "{own}");
 
-    let given = |sasl: &str| {
-        [
-            ("topic".to_string(), Given::Text("orders".to_string())),
-            ("sasl".to_string(), Given::Text(sasl.to_string())),
-        ]
-    };
+    let logging_in = |sasl: &str| [given("topic", "orders"), given("sasl", sasl)];
     for sasl in declaration::SASL_MECHANISMS {
-        assert!(KafkaTransport::open("broker:9092", Applies::Send, &given(sasl)).is_ok());
+        assert!(KafkaTransport::open("broker:9092", Applies::Send, &logging_in(sasl)).is_ok());
     }
 }
 
 #[test]
 fn the_security_settings_are_declared_once_and_the_frames_and_own_form_are_said() {
-    assert_eq!(KafkaTransport::SETTINGS.problems(), [] as [String; 0]);
+    KafkaTransport::SETTINGS.assert_sound();
     for security in declaration::SECURITY {
         let declared = KafkaTransport::SETTINGS
             .settings
