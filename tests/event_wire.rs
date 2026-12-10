@@ -5,7 +5,7 @@
 //! example. How near real time it is (the owner, 2026-09-26) is held in
 //! the module's timing program, `tests/measured`.
 
-use std::fs;
+use std::assert_matches;
 use std::time::Duration;
 
 use event::Event;
@@ -16,6 +16,8 @@ use retry::Retry;
 use xcluster::delivery::forward::Forwarder;
 use xmip_core_transport_kafka::event_wire::{KafkaEventRules, carried};
 
+// A test's own, so a helper's expect is read as a test's.
+#[cfg(test)]
 #[path = "event_wire/fixture.rs"]
 mod fixture;
 
@@ -52,7 +54,7 @@ fn the_kafka_binary_example_reads() {
                 .collect(),
             ..carried.clone()
         };
-        assert!(KafkaEventRules.read(&renamed).is_err(), "{other}");
+        assert_matches!(KafkaEventRules.read(&renamed), Err(_), "{other}");
     }
 }
 
@@ -64,7 +66,7 @@ fn a_published_event_arrives_as_the_same_event_in_either_mode() {
         let (address, told) = far_end(0);
         let mut forwarder = Forwarder::new(subscribed(&hub, &at), mode, wire(&address));
         let event = published();
-        let _ = hub.publish(event.clone());
+        assert_eq!(hub.publish(event.clone()), 1, "the subscription took it");
 
         let once = Retry::new(1, Duration::ZERO);
         let pumped = forwarder.pump(TIMEOUT, &[&once as &dyn Guard]);
@@ -80,12 +82,9 @@ fn a_published_event_arrives_as_the_same_event_in_either_mode() {
             Mode::Structured => assert_eq!(names, ["content-type"]),
             Mode::Binary => assert!(names.contains(&"ce_id") && names.contains(&"ce_xmipparty")),
         }
-        let wire_event = KafkaEventRules
-            .read(&carried(&record))
-            .expect("a WireEvent");
+        let wire_event = KafkaEventRules.read(&carried(record)).expect("a WireEvent");
         assert_eq!(wire_event.event().expect("a Xmip Event"), event, "{mode:?}");
     }
-    let _ = fs::remove_dir_all(&at);
 }
 
 #[test]
@@ -97,8 +96,8 @@ fn a_leader_that_refuses_is_retried_and_the_events_arrive_in_order() {
     let mut forwarder = Forwarder::new(subscription, Mode::Binary, wire(&address));
     let first = published();
     let second = published();
-    let _ = hub.publish(first.clone());
-    let _ = hub.publish(second.clone());
+    assert_eq!(hub.publish(first.clone()), 1, "the subscription took it");
+    assert_eq!(hub.publish(second.clone()), 1, "the subscription took it");
 
     let thrice = Retry::new(3, Duration::ZERO);
     let pumped = forwarder.pump(TIMEOUT, &[&thrice as &dyn Guard]);
@@ -107,12 +106,9 @@ fn a_leader_that_refuses_is_retried_and_the_events_arrive_in_order() {
     let arrived: Vec<Event> = (0..2)
         .map(|_| {
             let (_, record) = told.recv_timeout(TIMEOUT).expect("produced");
-            let wire_event = KafkaEventRules
-                .read(&carried(&record))
-                .expect("a WireEvent");
+            let wire_event = KafkaEventRules.read(&carried(record)).expect("a WireEvent");
             wire_event.event().expect("a Xmip Event")
         })
         .collect();
     assert_eq!(arrived, [first, second], "once each, in order");
-    let _ = fs::remove_dir_all(&at);
 }

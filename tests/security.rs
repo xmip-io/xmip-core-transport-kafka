@@ -6,6 +6,7 @@
 //! here (`security/stand_in.rs`): these tests prove Kafka's framing, never
 //! a mechanism's messages. Every refusal is said in words.
 
+use std::assert_matches;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -44,7 +45,10 @@ fn kept(password: &str) -> Arc<Kept> {
     kept
 }
 
+// The helpers that expect are marked a test's, so their expect is read as one.
+
 /// A Location logging in by `sasl` as [`USER`] with `password`, in the clear.
+#[cfg(test)]
 fn logging_in(sasl: &'static str, password: &str) -> Security {
     Security::plain(TECHNOLOGY)
         .logging_in(sasl, USER)
@@ -59,6 +63,7 @@ fn gates(offered: &[&'static str]) -> Arc<dyn Admit> {
 }
 
 /// A far end's listener on loopback, and its address.
+#[cfg(test)]
 fn bound() -> (TcpListener, String) {
     KafkaTransport::new("127.0.0.1:0", "orders")
         .bind()
@@ -67,6 +72,7 @@ fn bound() -> (TcpListener, String) {
 
 /// A far end that logs its client in through gates offering every
 /// mechanism Kafka lists.
+#[cfg(test)]
 fn admitting(listener: &TcpListener) -> Session {
     Session::accept(listener, Some(TIMEOUT))
         .expect("accepted")
@@ -119,7 +125,7 @@ fn a_mechanism_the_far_end_does_not_offer_is_refused_naming_those_it_does() {
         let mut session = Session::accept(&listener, Some(TIMEOUT))
             .expect("accepted")
             .admitting(Admission::new(gates(&["SCRAM-SHA-256"])));
-        assert!(session.next_produce().expect("closed").is_none());
+        assert_matches!(session.next_produce().expect("closed"), None);
         let refused = client.join().expect("the client").expect_err("not offered");
         let said = "logs a client in by SCRAM-SHA-256, and the Location by SCRAM-SHA-512";
         assert!(refused.message.contains(said), "{refused}");
@@ -160,7 +166,7 @@ fn a_far_end_that_logs_no_client_in_is_told_apart_in_words() {
 
 #[test]
 fn a_session_is_logged_in_again_before_its_lifetime_ends_and_closed_once_it_has() {
-    let lifetime = Duration::from_secs(60);
+    let lifetime = Duration::from_mins(1);
     let stepped = Arc::new(Stepped::default());
     let clock: Arc<dyn Clock> = Arc::clone(&stepped) as Arc<dyn Clock>;
     // Renewed: the client counts on the same clock, and logs in again at
@@ -225,8 +231,9 @@ fn plain_is_refused_in_the_clear_by_its_presenter_as_the_login_is_made() {
     thread::scope(|scope| {
         let client = scope.spawn(|| produced(&address, logging_in("PLAIN", "pencil"), b"x"));
         let mut session = admitting(&listener);
-        assert!(
-            !matches!(session.next_produce(), Ok(Some(_))),
+        assert_matches!(
+            session.next_produce(),
+            Ok(None) | Err(_),
             "nothing produced"
         );
         assert_eq!(session.logged_in(), None);
@@ -285,7 +292,8 @@ fn what_cannot_be_presented_is_refused_as_the_node_starts() {
 
     let logging_in = |sasl: &str| [given("topic", "orders"), given("sasl", sasl)];
     for sasl in declaration::SASL_MECHANISMS {
-        assert!(KafkaTransport::open("broker:9092", Applies::Send, &logging_in(sasl)).is_ok());
+        let opened = KafkaTransport::open("broker:9092", Applies::Send, &logging_in(sasl));
+        assert_matches!(opened, Ok(_), "{sasl}");
     }
 }
 
@@ -332,6 +340,8 @@ fn the_event_wire_logs_in_as_its_partys_topic_says() {
     });
 }
 
+// cfg(test) on its own, as clippy reads a test's helpers: all(test, ..) it does not.
+#[cfg(test)]
 #[cfg(feature = "tls")]
 #[path = "security/in_tls.rs"]
 mod in_tls;

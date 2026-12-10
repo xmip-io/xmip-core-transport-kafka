@@ -11,7 +11,7 @@ use std::io::Read;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 pub const API_PRODUCE: i16 = 0;
 pub const API_FETCH: i16 = 1;
@@ -36,11 +36,12 @@ pub const MAX_MESSAGE: usize = 100 * 1024 * 1024;
 
 /// Kafka's own fields, read off codec's cursor.
 pub trait Kafka<'a> {
-    /// A nullable string: length -1 is `None`.
+    /// A nullable string: length -1 is `None`. Lent from the bytes read; a
+    /// caller that keeps it copies it.
     ///
     /// # Errors
     /// Past the end, or not UTF-8.
-    fn nullable_string(&mut self) -> Result<Option<String>>;
+    fn nullable_string(&mut self) -> Result<Option<&'a str>>;
 
     /// Nullable bytes: length -1 is `None`.
     ///
@@ -56,13 +57,13 @@ pub trait Kafka<'a> {
 }
 
 impl<'a> Kafka<'a> for Cursor<'a> {
-    fn nullable_string(&mut self) -> Result<Option<String>> {
+    fn nullable_string(&mut self) -> Result<Option<&'a str>> {
         let Ok(length) = usize::try_from(self.i16_be()?) else {
             return Ok(None);
         };
-        String::from_utf8(self.take(length)?.to_vec())
+        str::from_utf8(self.take(length)?)
             .map(Some)
-            .map_err(|_| protocol_error("a string that is not UTF-8"))
+            .map_err(|unread| protocol_error(format!("a string that is not UTF-8: {unread}")))
     }
 
     fn nullable_bytes(&mut self) -> Result<Option<&'a [u8]>> {
@@ -77,119 +78,143 @@ impl<'a> Kafka<'a> for Cursor<'a> {
     }
 }
 
-/// Kafka's own fields, written beside codec's writer.
+/// `bytes` over what `out` holds from `at` on: a length or a checksum
+/// known only once what it counts is written behind it.
+///
+/// # Errors
+/// Where `out` ends before `at` and the bytes after it.
+pub(crate) fn fill<const N: usize>(out: &mut [u8], at: usize, bytes: [u8; N]) -> Result<()> {
+    let place = out
+        .get_mut(at..)
+        .and_then(<[u8]>::first_chunk_mut::<N>)
+        .ok_or_else(|| protocol_error(format!("no room for {N} bytes at {at}")))?;
+    *place = bytes;
+    Ok(())
+}
+
+/// Kafka's own fields, written beside codec's writer: each length only
+/// where it fits its prefix ([`fitting`]), so the prefix always says what
+/// follows: one that says other than the bytes after it is never written.
 pub trait KafkaWrite {
     /// A nullable string: `None` is length -1.
-    fn nullable_string(&mut self, value: Option<&str>) -> &mut Self;
+    ///
+    /// # Errors
+    /// A string longer than an `INT16` counts.
+    fn nullable_string(&mut self, value: Option<&str>) -> Result<&mut Self>;
 
     /// Nullable bytes: `None` is length -1.
-    fn nullable_bytes(&mut self, value: Option<&[u8]>) -> &mut Self;
+    ///
+    /// # Errors
+    /// More bytes than an `INT32` counts.
+    fn nullable_bytes(&mut self, value: Option<&[u8]>) -> Result<&mut Self>;
 
     /// An array's count; the elements follow.
-    fn count(&mut self, count: usize) -> &mut Self;
+    ///
+    /// # Errors
+    /// A count more than an `INT32` holds.
+    fn count(&mut self, count: usize) -> Result<&mut Self>;
 }
 
 impl KafkaWrite for Vec<u8> {
-    fn nullable_string(&mut self, value: Option<&str>) -> &mut Self {
-        match value {
+    fn nullable_string(&mut self, value: Option<&str>) -> Result<&mut Self> {
+        Ok(match value {
             Some(text) => self
-                .i16_be(i16::try_from(text.len()).unwrap_or(i16::MAX))
+                .i16_be(fitting(text.len(), "a string over its two-byte length")?)
                 .bytes(text.as_bytes()),
             None => self.i16_be(-1),
-        }
+        })
     }
 
-    fn nullable_bytes(&mut self, value: Option<&[u8]>) -> &mut Self {
-        match value {
+    fn nullable_bytes(&mut self, value: Option<&[u8]>) -> Result<&mut Self> {
+        Ok(match value {
             Some(bytes) => self
-                .i32_be(i32::try_from(bytes.len()).unwrap_or(i32::MAX))
+                .i32_be(fitting(bytes.len(), "bytes over their four-byte length")?)
                 .bytes(bytes),
             None => self.i32_be(-1),
-        }
+        })
     }
 
-    fn count(&mut self, count: usize) -> &mut Self {
-        self.i32_be(i32::try_from(count).unwrap_or(i32::MAX))
+    fn count(&mut self, count: usize) -> Result<&mut Self> {
+        Ok(self.i32_be(fitting(count, "an array over its four-byte count")?))
     }
 }
 
 /// A request: the size, the header, and `body`.
-#[must_use]
+///
+/// # Errors
+/// A client id longer than an `INT16` counts, or a request longer than its
+/// `INT32` size.
 pub fn request(
     api_key: i16,
     api_version: i16,
     correlation: i32,
     client: &str,
     body: &[u8],
-) -> Vec<u8> {
-    let mut header = Vec::new();
-    header
-        .i16_be(api_key)
+) -> Result<Vec<u8>> {
+    // Key, version and correlation (8 bytes), the client id's length (2) and
+    // the id.
+    let mut out = sized(client.len().saturating_add(10), body)?;
+    out.i16_be(api_key)
         .i16_be(api_version)
         .i32_be(correlation)
-        .nullable_string(Some(client))
+        .nullable_string(Some(client))?
         .bytes(body);
-    frame(&header)
+    Ok(out)
 }
 
 /// A response: the size, the correlation id, and `body`.
-#[must_use]
-pub fn response(correlation: i32, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+///
+/// # Errors
+/// A response longer than its `INT32` size.
+pub fn response(correlation: i32, body: &[u8]) -> Result<Vec<u8>> {
+    let mut out = sized(4, body)?;
     out.i32_be(correlation).bytes(body);
-    frame(&out)
+    Ok(out)
 }
 
-fn frame(message: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(message.len() + 4);
-    out.i32_be(i32::try_from(message.len()).unwrap_or(i32::MAX))
-        .bytes(message);
-    out
+/// One buffer for a message of `header` bytes and `body`, its size written
+/// first, so that the body is copied once.
+///
+/// # Errors
+/// A message longer than its `INT32` size.
+fn sized(header: usize, body: &[u8]) -> Result<Vec<u8>> {
+    // Past what a usize holds is past what the prefix does.
+    let size = header.saturating_add(body.len());
+    let mut out = Vec::with_capacity(size.saturating_add(4));
+    out.i32_be(fitting(size, "a message over its four-byte size")?);
+    Ok(out)
 }
 
 /// Read one message behind its size, or `None` when the peer closed
 /// between messages.
 ///
 /// # Errors
-/// A connection that closes mid-message, or a size over [`MAX_MESSAGE`].
+/// A connection that closes mid-message, a negative size, or a size over
+/// [`MAX_MESSAGE`].
 pub fn read_message(reader: &mut impl Read) -> Result<Option<Vec<u8>>> {
-    let mut size = [0u8; 4];
-    let first = reader
-        .read(&mut size[..1])
-        .map_err(|e| classify("reading a message size", &e))?;
-    if first == 0 {
+    let Some(size) = net::read::header::<4>(reader, "a message size")? else {
         return Ok(None);
-    }
-    reader
-        .read_exact(&mut size[1..])
-        .map_err(|e| classify("reading a message size", &e))?;
-    let size = usize::try_from(i32::from_be_bytes(size))
-        .map_err(|_| protocol_error("a negative message size"))?;
-    if size > MAX_MESSAGE {
-        return Err(protocol_error("a message over what Xmip will read"));
-    }
-    let mut message = vec![0u8; size];
-    reader
-        .read_exact(&mut message)
-        .map_err(|e| classify("reading a message", &e))?;
-    Ok(Some(message))
+    };
+    let size: usize = fitting(i32::from_be_bytes(size), "a negative message size")?;
+    net::ceiling::within(size, MAX_MESSAGE, "Xmip reads in one message")?;
+    Ok(Some(net::read::exact(reader, size, "a message")?))
 }
 
 /// The header of a request: api key, version, correlation id, client id,
-/// and the body after them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestHeader {
+/// and the body after them, the client id lent from the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestHeader<'a> {
     pub api_key: i16,
     pub api_version: i16,
     pub correlation: i32,
-    pub client: Option<String>,
+    pub client: Option<&'a str>,
 }
 
 /// Split a request message into its header and body.
 ///
 /// # Errors
 /// A message shorter than a header.
-pub fn read_request(message: &[u8]) -> Result<(RequestHeader, &[u8])> {
+pub fn read_request(message: &[u8]) -> Result<(RequestHeader<'_>, &[u8])> {
     let mut cursor = Cursor::new(message);
     let header = RequestHeader {
         api_key: cursor.i16_be()?,
@@ -202,21 +227,29 @@ pub fn read_request(message: &[u8]) -> Result<(RequestHeader, &[u8])> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
-    #[test]
-    fn primitives_and_framing_round_trip() {
+    /// Every primitive and every one of Kafka's own fields, written.
+    fn fields() -> Result<Vec<u8>> {
         let mut body = Vec::new();
         body.i8(-1)
             .i16_be(300)
             .i32_be(-70_000)
             .i64_be(1 << 40)
-            .nullable_string(Some("orders"))
-            .nullable_string(None)
-            .nullable_bytes(Some(b"bin"))
-            .nullable_bytes(None)
-            .count(2);
-        let request = request(API_PRODUCE, 3, 7, "xmip", &body);
+            .nullable_string(Some("orders"))?
+            .nullable_string(None)?
+            .nullable_bytes(Some(b"bin"))?
+            .nullable_bytes(None)?
+            .count(2)?;
+        Ok(body)
+    }
+
+    #[test]
+    fn primitives_and_framing_round_trip() {
+        let body = fields().expect("written");
+        let request = request(API_PRODUCE, 3, 7, "xmip", &body).expect("framed");
         let message = read_message(&mut request.as_slice())
             .expect("read")
             .expect("one");
@@ -227,7 +260,7 @@ mod tests {
                 api_key: API_PRODUCE,
                 api_version: 3,
                 correlation: 7,
-                client: Some("xmip".into())
+                client: Some("xmip")
             }
         );
         let mut cursor = Cursor::new(rest);
@@ -235,10 +268,7 @@ mod tests {
         assert_eq!(cursor.i16_be().expect("i16"), 300);
         assert_eq!(cursor.i32_be().expect("i32"), -70_000);
         assert_eq!(cursor.i64_be().expect("i64"), 1 << 40);
-        assert_eq!(
-            cursor.nullable_string().expect("s").as_deref(),
-            Some("orders")
-        );
+        assert_eq!(cursor.nullable_string().expect("s"), Some("orders"));
         assert_eq!(cursor.nullable_string().expect("null"), None);
         assert_eq!(cursor.nullable_bytes().expect("b"), Some(&b"bin"[..]));
         assert_eq!(cursor.nullable_bytes().expect("null"), None);
@@ -247,13 +277,44 @@ mod tests {
         let error = cursor.count().expect_err("past the end");
         assert!(error.message.contains("runs past"), "{}", error.message);
         assert!(!error.retryable);
-        let response = response(7, &[1, 2]);
+        let response = response(7, &[1, 2]).expect("framed");
         let message = read_message(&mut response.as_slice())
             .expect("read")
             .expect("one");
         assert_eq!(Cursor::new(&message).i32_be().expect("correlation"), 7);
-        assert!(read_message(&mut &[][..]).expect("closed").is_none());
-        assert!(read_message(&mut &[0, 0, 0, 5, 1][..]).is_err(), "short");
-        assert!(read_message(&mut &[0x7f, 0, 0, 0][..]).is_err(), "too big");
+        assert_matches!(read_message(&mut &[][..]).expect("closed"), None);
+        assert_matches!(read_message(&mut &[0, 0, 0, 5, 1][..]), Err(_), "short");
+        assert_matches!(read_message(&mut &[0x7f, 0, 0, 0][..]), Err(_), "too big");
+    }
+
+    #[test]
+    fn a_length_more_than_its_prefix_holds_is_refused_and_nothing_written() {
+        let mut out = Vec::new();
+        let fits = "x".repeat(32_767);
+        assert_eq!(
+            out.nullable_string(Some(&fits)).expect("fits").len(),
+            2 + 32_767
+        );
+        out.clear();
+        let error = out
+            .nullable_string(Some(&"x".repeat(32_768)))
+            .expect_err("over what an INT16 counts");
+        assert!(
+            error
+                .message
+                .contains("a string over its two-byte length: 32768"),
+            "{error}"
+        );
+        assert!(!error.retryable);
+        assert!(
+            out.is_empty(),
+            "no prefix that says other than what follows"
+        );
+        let error = out.count(usize::MAX).expect_err("over what an INT32 holds");
+        assert!(
+            error.message.contains("an array over its four-byte count"),
+            "{error}"
+        );
+        assert!(out.is_empty(), "no count that says other than what follows");
     }
 }

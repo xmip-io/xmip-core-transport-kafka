@@ -64,7 +64,8 @@ impl Rules for KafkaEventRules {
 pub struct Topic {
     /// The broker, `host:port`, that leads the partition.
     pub broker: String,
-    pub topic: String,
+    /// The topic's name.
+    pub name: String,
     pub partition: i32,
     /// The `client.id` the producer presents.
     pub client: String,
@@ -80,7 +81,7 @@ impl Topic {
     pub fn new(broker: impl Into<String>, topic: impl Into<String>) -> Self {
         Self {
             broker: broker.into(),
-            topic: topic.into(),
+            name: topic.into(),
             partition: 0,
             client: "xmip".to_string(),
             security: Arc::new(Security::plain(env!("CARGO_PKG_NAME"))),
@@ -111,6 +112,7 @@ impl Topic {
 }
 
 /// The Kafka wire: each Party's topic, and the connections kept to each.
+#[derive(Debug)]
 pub struct EventWire {
     topics: BTreeMap<PartyId, Topic>,
     timeout: Option<Duration>,
@@ -167,7 +169,7 @@ impl Wire for EventWire {
                 |client| {
                     let entry = Entry::new(None, Some(&carried.body)).with_headers(&headers);
                     client
-                        .produce_entry(&topic.topic, topic.partition, entry)
+                        .produce_entry(&topic.name, topic.partition, entry)
                         .map(|_| ())
                 },
             )
@@ -192,19 +194,20 @@ pub fn headers(carried: &Carried) -> Vec<Header> {
 
 /// What `record` carries, for [`KafkaEventRules`] to read a `WireEvent` from:
 /// its `content-type` header as the content type, every other header as
-/// text, its value as the body.
+/// text, its value as the body. The record is taken: its value and its
+/// headers become the event's.
 #[must_use]
-pub fn carried(record: &Record) -> Carried {
+pub fn carried(record: Record) -> Carried {
     let mut carried = Carried {
-        body: record.value.clone().unwrap_or_default(),
+        body: record.value.unwrap_or_default(),
         ..Carried::default()
     };
-    for (name, value) in &record.headers {
-        let text = String::from_utf8_lossy(value).into_owned();
+    for (name, value) in record.headers {
+        let text = String::from_utf8_lossy_owned(value);
         if name == CONTENT_TYPE {
             carried.content_type = Some(text);
         } else {
-            carried.headers.push((name.clone(), text));
+            carried.headers.push((name, text));
         }
     }
     carried
@@ -235,14 +238,14 @@ mod tests {
             value: Some(carried.body.clone()),
             headers,
         };
-        assert_eq!(super::carried(&record), carried);
+        assert_eq!(super::carried(record), carried);
         let bare = Record {
             offset: 0,
             key: None,
             value: None,
             headers: Vec::new(),
         };
-        assert_eq!(super::carried(&bare), Carried::default());
+        assert_eq!(super::carried(bare), Carried::default());
     }
 
     #[test]

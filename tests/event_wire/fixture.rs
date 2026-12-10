@@ -25,28 +25,28 @@ use xmip_core_transport_kafka::event_wire::{EventWire, Topic};
 use xmip_core_transport_kafka::records::Record;
 
 /// The subscriber, a remote Party.
-pub const PARTY: PartyId = PartyId::new(21);
+pub(crate) const PARTY: PartyId = PartyId::new(21);
 
 /// A hub whose policy allows the Party these tests subscribe as: being in
 /// this process admits nobody (ADR-0065, amendment 2026-09-26).
-pub fn allowing() -> Hub {
+pub(crate) fn allowing() -> Hub {
     Hub::new(vec![Arc::new(PartyPolicy::new().allow(PARTY))])
 }
 
-pub const TOPIC: &str = "xmip.events";
+pub(crate) const TOPIC: &str = "xmip.events";
 
-pub const TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A temporary audit directory of its own, not made yet and never the
 /// estate's, in a folder removed when the test ends, once audit's keeper
 /// kept what was handed to it.
-pub fn audit_at(name: &str) -> (Folder, PathBuf) {
+pub(crate) fn audit_at(name: &str) -> (Folder, PathBuf) {
     let folder = Folder::new(&format!("kafka-{name}"));
     let at = folder.join("audit");
     (folder, at)
 }
 
-pub fn subscribed(hub: &Hub, at: &Path) -> EventSubscription {
+pub(crate) fn subscribed(hub: &Hub, at: &Path) -> EventSubscription {
     let audit = ProgramAudit::new("xmip-core-transport-kafka tests", Some(FileSink::new(at)));
     hub.subscribe(
         fixture::subscriber(&fixture::party(PARTY), audit),
@@ -56,7 +56,7 @@ pub fn subscribed(hub: &Hub, at: &Path) -> EventSubscription {
     .expect("allowed")
 }
 
-pub fn published() -> Event {
+pub(crate) fn published() -> Event {
     Event::completed(
         Stage::Send,
         Outcome::Failure,
@@ -74,7 +74,7 @@ pub fn published() -> Event {
 /// The far end: one broker session after another, the first `refusing`
 /// produces answered `REQUEST_TIMED_OUT`, each record kept handed over with
 /// the moment it arrived.
-pub fn far_end(refusing: u32) -> (String, Receiver<(Instant, Record)>) {
+pub(crate) fn far_end(refusing: u32) -> (String, Receiver<(Instant, Record)>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let address = listener.local_addr().expect("address").to_string();
     let (tell, told) = mpsc::channel();
@@ -97,7 +97,7 @@ pub fn far_end(refusing: u32) -> (String, Receiver<(Instant, Record)>) {
     (address, told)
 }
 
-pub fn wire(address: &str) -> EventWire {
+pub(crate) fn wire(address: &str) -> EventWire {
     EventWire::new()
         .to(PARTY, Topic::new(address, TOPIC).presenting("xmip-events"))
         .timing_out_after(TIMEOUT)

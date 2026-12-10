@@ -4,21 +4,23 @@
 //! secures, logged in before the first and again before its session's
 //! lifetime ends (`crate::sasl`).
 
+use std::fmt;
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-use transport::error::{Result, TransportError, classify, protocol_error};
+use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
+use transport::error::{Result, TransportError, classify, fitting, protocol_error};
 use transport::pool::{Pooled, alive};
 use transport::socket;
 
-use crate::records::{Entry, Record, decode_batches, encode_batch};
+use crate::records::{Entry, Record, batch_most, decode_batches, put_batch};
 use crate::security::{Duplex, Security};
-use codec::cursor::Cursor;
-use codec::writer::ByteWriter;
-
-use crate::wire::{API_FETCH, API_METADATA, API_PRODUCE, Kafka, KafkaWrite, read_message, request};
+use crate::wire::{
+    API_FETCH, API_METADATA, API_PRODUCE, Kafka, KafkaWrite, fill, read_message, request,
+};
 
 /// The `acks` a produce asks for: -1, every in-sync replica has the record
 /// before the broker answers. The leader alone (1) loses an acknowledged
@@ -51,6 +53,19 @@ pub struct Client {
     /// reading: before its lifetime ends (KIP-368).
     pub(crate) renew_at: Option<i128>,
     correlation: i32,
+}
+
+/// The connection has no `Debug`; a client is shown by its name, how it is
+/// secured and where its requests stand.
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("name", &self.name)
+            .field("security", &self.security)
+            .field("renew_at", &self.renew_at)
+            .field("correlation", &self.correlation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {
@@ -129,8 +144,9 @@ impl Client {
     /// Where the broker went away, or answered an error for the topic.
     pub fn metadata(&mut self, topic: &str) -> Result<TopicMetadata> {
         self.renewed()?;
-        let mut body = Vec::new();
-        body.count(1).nullable_string(Some(topic));
+        // The count and the topic's length take 6 bytes.
+        let mut body = Vec::with_capacity(topic.len().saturating_add(6));
+        body.count(1)?.nullable_string(Some(topic))?;
         let answer = self.call(API_METADATA, 1, &body)?;
         let mut reader = Cursor::new(&answer);
         let mut brokers = Vec::new();
@@ -197,19 +213,30 @@ impl Client {
     /// ([`ALL_IN_SYNC_REPLICAS`]); the offset it was written at.
     ///
     /// # Errors
-    /// Where the broker went away or answered an error.
+    /// Where the broker went away or answered an error, or the topic or the
+    /// record is longer than its length prefix holds.
     pub fn produce_entry(&mut self, topic: &str, partition: i32, entry: Entry<'_>) -> Result<i64> {
         self.renewed()?;
-        let batch = encode_batch(0, &[entry]);
-        let mut body = Vec::new();
-        body.nullable_string(None)
+        let entries = [entry];
+        // The fields around the topic and the batch take 26 bytes. The batch
+        // is written in its place, behind an INT32 size filled in after it.
+        let fields = topic.len().saturating_add(26);
+        let mut body = Vec::with_capacity(fields.saturating_add(batch_most(&entries)));
+        body.nullable_string(None)?
             .i16_be(ALL_IN_SYNC_REPLICAS)
             .i32_be(10_000)
-            .count(1)
-            .nullable_string(Some(topic))
-            .count(1)
+            .count(1)?
+            .nullable_string(Some(topic))?
+            .count(1)?
             .i32_be(partition)
-            .nullable_bytes(Some(&batch));
+            .i32_be(0); // the batch's size, filled in below
+        let at = body.len();
+        put_batch(&mut body, 0, &entries)?;
+        let size: i32 = fitting(
+            body.len().saturating_sub(at),
+            "a batch over its four-byte size",
+        )?;
+        fill(&mut body, at.saturating_sub(4), size.to_be_bytes())?;
         let answer = self.call(API_PRODUCE, 3, &body)?;
         let mut reader = Cursor::new(&answer);
         if reader.count()? == 0 {
@@ -234,15 +261,16 @@ impl Client {
     /// Where the broker went away or answered an error.
     pub fn fetch(&mut self, topic: &str, partition: i32, offset: i64) -> Result<Vec<Record>> {
         self.renewed()?;
-        let mut body = Vec::new();
+        // The fields around the topic take 43 bytes.
+        let mut body = Vec::with_capacity(topic.len().saturating_add(43));
         body.i32_be(-1)
             .i32_be(100)
             .i32_be(1)
             .i32_be(1 << 20)
             .i8(0)
-            .count(1)
-            .nullable_string(Some(topic))
-            .count(1)
+            .count(1)?
+            .nullable_string(Some(topic))?
+            .count(1)?
             .i32_be(partition)
             .i64_be(offset)
             .i32_be(1 << 20);
@@ -272,9 +300,15 @@ impl Client {
     }
 
     /// One request and its answer, past the correlation ID.
+    ///
+    /// # Errors
+    /// Where the broker went away, closed before answering, or answered
+    /// another request.
     pub(crate) fn call(&mut self, api_key: i16, api_version: i16, body: &[u8]) -> Result<Vec<u8>> {
-        self.correlation += 1;
-        let message = request(api_key, api_version, self.correlation, &self.name, body);
+        // A connection kept long enough counts past what an INT32 holds:
+        // the ID only tells one answer from the next, so it wraps.
+        self.correlation = self.correlation.wrapping_add(1);
+        let message = request(api_key, api_version, self.correlation, &self.name, body)?;
         let writer = self.connection.get_mut();
         writer
             .write_all(&message)
@@ -282,18 +316,18 @@ impl Client {
         writer
             .flush()
             .map_err(|e| classify("flushing a request", &e))?;
-        let answer = read_message(&mut self.connection)?.ok_or_else(|| {
+        let mut answer = read_message(&mut self.connection)?.ok_or_else(|| {
             protocol_error(format!(
                 "the broker closed before answering: a listener that asks for SASL or TLS \
                  closes so, and the Location connects {}",
                 self.security.protocol()
             ))
         })?;
-        let mut reader = Cursor::new(&answer);
-        if reader.i32_be()? != self.correlation {
+        if Cursor::new(&answer).i32_be()? != self.correlation {
             return Err(protocol_error("an answer to another request"));
         }
-        Ok(reader.remaining().to_vec())
+        answer.drain(..4);
+        Ok(answer)
     }
 }
 

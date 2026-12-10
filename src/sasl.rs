@@ -73,7 +73,12 @@ impl Client {
                 Step::Send(said) => (answered, lifetime) = self.step(sasl, said.bytes())?,
                 Step::Done => {
                     self.renew_at = (lifetime > 0).then(|| {
-                        let lifetime = i128::from(lifetime) * 1_000_000 * RENEW_AT_PERCENT / 100;
+                        // An INT64 of milliseconds, in nanoseconds and times the
+                        // percent, stays far inside an i128: nothing saturates.
+                        let lifetime = i128::from(lifetime)
+                            .saturating_mul(1_000_000)
+                            .saturating_mul(RENEW_AT_PERCENT)
+                            .div_euclid(100);
                         self.security
                             .clock
                             .monotonic_nanos()
@@ -105,8 +110,9 @@ impl Client {
 
     /// `SaslHandshake` v1 for `sasl`.
     fn handshake(&mut self, sasl: &str) -> Result<()> {
-        let mut body = Vec::new();
-        body.nullable_string(Some(sasl));
+        // The mechanism behind its INT16 length.
+        let mut body = Vec::with_capacity(sasl.len().saturating_add(2));
+        body.nullable_string(Some(sasl))?;
         let answer = self.call(API_SASL_HANDSHAKE, 1, &body)?;
         let mut reader = Cursor::new(&answer);
         let error = reader.i16_be()?;
@@ -131,8 +137,9 @@ impl Client {
     /// One `SaslAuthenticate` v1: `bytes` out, the broker's answer and the
     /// session's lifetime in milliseconds back, 0 for none.
     fn step(&mut self, sasl: &str, bytes: &[u8]) -> Result<(Vec<u8>, i64)> {
-        let mut body = Vec::new();
-        body.nullable_bytes(Some(bytes));
+        // The bytes behind their INT32 length.
+        let mut body = Vec::with_capacity(bytes.len().saturating_add(4));
+        body.nullable_bytes(Some(bytes))?;
         let answer = self.call(API_SASL_AUTHENTICATE, 1, &body)?;
         let mut reader = Cursor::new(&answer);
         let error = reader.i16_be()?;

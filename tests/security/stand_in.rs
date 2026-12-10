@@ -93,7 +93,7 @@ impl Exchange for Proving {
 /// The Location's own secret `secret`, read from `kept`, going out by the
 /// stand-in in `sasl`, as the build hands it where the Location's `sasl`
 /// names that mechanism (`Configured::own`).
-pub fn own(kept: &Arc<Kept>, secret: &str, sasl: &'static str) -> Presenting {
+pub(crate) fn own(kept: &Arc<Kept>, secret: &str, sasl: &'static str) -> Presenting {
     let presenter: Arc<dyn Presenter> = Arc::new(Saying);
     Presenting::own(
         kept.secured(secret),
@@ -102,14 +102,14 @@ pub fn own(kept: &Arc<Kept>, secret: &str, sasl: &'static str) -> Presenting {
 }
 
 /// The users a far end admits, and the mechanisms it offers.
-pub struct Gates {
+pub(crate) struct Gates {
     users: BTreeMap<String, String>,
     offered: Vec<&'static str>,
 }
 
 impl Gates {
     /// Admitting `user` with `password`, by every mechanism in `offered`.
-    pub fn admitting(user: &str, password: &str, offered: &[&'static str]) -> Self {
+    pub(crate) fn admitting(user: &str, password: &str, offered: &[&'static str]) -> Self {
         Self {
             users: BTreeMap::from([(user.to_string(), password.to_string())]),
             offered: offered.to_vec(),
