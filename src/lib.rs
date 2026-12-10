@@ -48,6 +48,11 @@
 //! its value, the attributes and the content type its headers, as the
 //! wire event's Kafka binding says — and reads one back off a record.
 //!
+//! **A technology that speaks Kafka on the wire has this transport for
+//! its own** ([`Technology`]): redpanda's holds one speaking as Redpanda,
+//! with Redpanda's name, origins, refusals and target forms, and adds only
+//! its Admin API's check before a receive.
+//!
 //! **Built with its `declaration` feature alone** the crate is
 //! [`declaration`].
 
@@ -60,6 +65,8 @@ pub mod declaration;
 #[cfg(feature = "default")]
 pub mod event_wire;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod reading;
 #[cfg(feature = "default")]
 pub mod records;
@@ -69,6 +76,8 @@ pub mod sasl;
 pub mod security;
 #[cfg(feature = "default")]
 pub mod session;
+#[cfg(feature = "default")]
+mod technology;
 #[cfg(feature = "default")]
 pub mod wire;
 
@@ -84,8 +93,6 @@ pub use admission::Admission;
 #[cfg(feature = "default")]
 pub use client::{Client, TopicMetadata};
 #[cfg(feature = "default")]
-use net::Target;
-#[cfg(feature = "default")]
 pub use reading::Reading;
 #[cfg(feature = "default")]
 pub use records::Record;
@@ -94,21 +101,24 @@ pub use security::Security;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
+use technology::KAFKA;
+#[cfg(feature = "default")]
+pub use technology::{Naming, Technology};
+#[cfg(feature = "default")]
 use transport::error::{Result, fitting};
 #[cfg(feature = "default")]
-use transport::listening::{Accepting, Listening};
-#[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-#[cfg(feature = "default")]
-use transport::{ArrivalIdentity, Configured, arrived::next_arrival, destination, socket};
-#[cfg(feature = "default")]
-use transport::{Arrived, Directions, Pool, Transport};
+use transport::{Arrived, Configured, Directions, Pool, Transport, destination, socket};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
+/// Kafka's transport, for kafka and for every technology that speaks Kafka
+/// on the wire ([`Technology`]).
 #[cfg(feature = "default")]
 #[derive(Debug)]
 pub struct KafkaTransport {
+    /// The technology this transport speaks for: what it answers to and
+    /// writes, and how its targets name a broker.
+    technology: &'static Technology,
     bootstrap: String,
     topic: String,
     partition: i32,
@@ -133,7 +143,19 @@ impl KafkaTransport {
     /// reading from its beginning, in the clear.
     #[must_use]
     pub fn new(bootstrap: impl Into<String>, topic: impl Into<String>) -> Self {
+        Self::speaking_as(&KAFKA, bootstrap, topic)
+    }
+
+    /// The same, speaking as `technology`: answering to its name, writing
+    /// its origins, refusing in its words, and reading its targets.
+    #[must_use]
+    pub fn speaking_as(
+        technology: &'static Technology,
+        bootstrap: impl Into<String>,
+        topic: impl Into<String>,
+    ) -> Self {
         Self {
+            technology,
             bootstrap: bootstrap.into(),
             topic: topic.into(),
             partition: 0,
@@ -142,8 +164,35 @@ impl KafkaTransport {
             timeout: None,
             producers: Pool::new(),
             fetchers: Pool::new(),
-            security: Arc::new(Security::plain(env!("CARGO_PKG_NAME"))),
+            security: Arc::new(Security::plain(technology.package)),
         }
+    }
+
+    /// Speaking as `technology`, at `address`, as a Location's `settings`
+    /// say: its topic, partition, offset and security, the settings kafka's
+    /// declaration says for every technology speaking Kafka. The one
+    /// reading of them, for kafka's [`Configured::configured`] and for every
+    /// technology whose transport this is.
+    ///
+    /// # Errors
+    /// Where the security settings cannot be met ([`Security::read`]), or
+    /// the partition is past what Kafka numbers.
+    pub fn configured_as(
+        technology: &'static Technology,
+        address: &str,
+        settings: &Read,
+    ) -> Result<Self> {
+        let security = Security::read(technology.package, settings)?;
+        let mut transport =
+            Self::speaking_as(technology, address, settings.text("topic")).secured_by(security);
+        if let Some(partition) = settings.optional_integer("partition") {
+            let partition = fitting(partition, "a partition past what Kafka numbers")?;
+            transport = transport.on_partition(partition);
+        }
+        if let Some(offset) = settings.optional_integer("offset") {
+            transport = transport.reading_from(offset);
+        }
+        Ok(transport)
     }
 
     /// Every connection secured as `security` says.
@@ -205,12 +254,12 @@ impl KafkaTransport {
         Session::accept(listener, self.timeout)
     }
 
-    /// Where a target names the broker and topic itself —
-    /// `kafka://host:9092/orders` — or is a topic alone on this transport's
-    /// cluster, or empty and this transport's topic
-    /// (`transport::destination::on_server`).
+    /// Where a target names the broker and topic itself, as its
+    /// technology's [`Naming`] reads it — `kafka://host:9092/orders` — or
+    /// is a topic alone on this transport's cluster, or empty and this
+    /// transport's topic (`transport::destination::on_server`).
     fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str) {
-        let named = Target::under(Self::SCHEMES, target);
+        let named = self.technology.naming.read(self.technology.schemes, target);
         destination::on_server(target, named, (&self.bootstrap, &self.topic))
     }
 
@@ -227,13 +276,6 @@ impl KafkaTransport {
                     .map(|_| ())
             },
         )
-    }
-
-    /// Both ends on this machine: an ephemeral local port, the loopback
-    /// timeout, one topic called `probe`.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "probe").timing_out_after(LOOPBACK_TIMEOUT)
     }
 }
 
@@ -252,16 +294,7 @@ impl Configured for KafkaTransport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        let security = Security::read(env!("CARGO_PKG_NAME"), settings)?;
-        let mut transport = Self::new(address, settings.text("topic")).secured_by(security);
-        if let Some(partition) = settings.optional_integer("partition") {
-            let partition = fitting(partition, "a partition past what Kafka numbers")?;
-            transport = transport.on_partition(partition);
-        }
-        if let Some(offset) = settings.optional_integer("offset") {
-            transport = transport.reading_from(offset);
-        }
-        Ok(transport)
+        Self::configured_as(&KAFKA, address, settings)
     }
 
     /// A Party's or Xmip's own certificate in TLS, and whatever a SASL
@@ -293,7 +326,7 @@ impl Configured for KafkaTransport {
 #[cfg(feature = "default")]
 impl Transport for KafkaTransport {
     fn name(&self) -> &'static str {
-        "kafka"
+        self.technology.name
     }
 
     fn directions(&self) -> Directions {
@@ -327,8 +360,8 @@ impl Transport for KafkaTransport {
             |client| client.fetch(&self.topic, self.partition, from),
         )?;
         let origin = format!(
-            "kafka://{}/{}/{}",
-            self.bootstrap, self.topic, self.partition
+            "{}://{}/{}/{}",
+            self.technology.name, self.bootstrap, self.topic, self.partition
         );
         self.reading.hand_up(from, records, most, &origin)
     }
@@ -349,51 +382,13 @@ impl Transport for KafkaTransport {
     }
 }
 
-/// What a far end does with its one producer and its one record, waiting
-/// `timeout` on each: the leader's side of a loopback round, and of every
-/// technology that speaks Kafka on the wire (redpanda). It holds the timeout
-/// rather than the transport: the transport carries a cursor under a lock,
-/// and a far end has no offset to keep.
-#[cfg(feature = "default")]
-#[must_use]
-pub fn producing(timeout: Option<Duration>) -> impl Accepting {
-    move |listener: &TcpListener| {
-        next_arrival(
-            Session::accept(listener, timeout)?.next_produce()?,
-            "the client closed without producing",
-        )
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for KafkaTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "the broker delivers it: its headers say who sent it, the peer is the broker",
-        )
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        Ok(Box::new(Listening::new(
-            producing(self.timeout),
-            self.bind()?,
-        )))
-    }
-
-    /// A producer of its own to `address`, one record on this transport's
-    /// topic, acknowledged by all in-sync replicas before it returns.
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let mut near = Self::new(address, &self.topic).on_partition(self.partition);
-        near.timeout = self.timeout;
-        near.send(&self.topic, payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::assert_matches;
     use transport::Refusal;
+    use transport::arrived::next_arrival;
+    use transport::loopback::Loopback;
     use transport::payload::{edge_payloads, sized_payloads};
     use xcore::settings::Applies;
 

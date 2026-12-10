@@ -41,9 +41,9 @@ Every produce asks for `acks=-1` (`client::ALL_IN_SYNC_REPLICAS`): the broker an
 
 ## Receiving
 
-A Receive Location fetches on a connection found and connected on its first receive and kept: the leader the bootstrap broker names for the topic's partition 0, or the bootstrap broker itself where it leads or names none (`Client::to_leader`, the one lookup the redpanda technology calls too). The offset it reads from is the transport's cursor. A connection the broker closed is replaced, and the leader asked again. An arrival's origin carries what the fetch knew: `kafka://broker/orders/0?offset=41`.
+A Receive Location fetches on a connection found and connected on its first receive and kept: the leader the bootstrap broker names for the topic's partition 0, or the bootstrap broker itself where it leads or names none (`Client::to_leader`). The offset it reads from is the transport's cursor. A connection the broker closed is replaced, and the leader asked again. An arrival's origin carries what the fetch knew: `kafka://broker/orders/0?offset=41`.
 
-Each record is handed up once (`reading::Reading`, which the redpanda technology can call too). A Fetch answers whole record batches, so it may return records below the offset asked for; those are skipped. The next receive fetches past what was handed up, not from the cursor, since the runtime asks a waiting Location again while what it handed up is still in its receive cycle; a failed record, or one dropped untold, moves that mark back, so it and those after it are fetched again. Each acknowledgement moves the cursor from where the record before it ended, so the gaps a compacted topic leaves are crossed.
+Each record is handed up once (`reading::Reading`). A Fetch answers whole record batches, so it may return records below the offset asked for; those are skipped. The next receive fetches past what was handed up, not from the cursor, since the runtime asks a waiting Location again while what it handed up is still in its receive cycle; a failed record, or one dropped untold, moves that mark back, so it and those after it are fetched again. Each acknowledgement moves the cursor from where the record before it ended, so the gaps a compacted topic leaves are crossed.
 
 ## Acknowledgement
 
@@ -52,6 +52,10 @@ A fetched record is acknowledged after the runtime's whole receive cycle, not as
 ## The deduplication key
 
 A keyed send (the key `Transport::send_from` is handed, `Outgoing::key`) carries the Journey's identifier as the record's key, the same on every attempt on one Journey; the partition stays the Location's. A broker appends a record produced again — an idempotent producer's deduplication, not spoken here, holds within one producer session only — so the key is what a consumer recognizes a repeat by, and what a compacted topic keeps one record of. An unkeyed `send` writes a null key.
+
+## Every technology speaking Kafka
+
+A technology that speaks Kafka on the wire has this transport for its own: `KafkaTransport::speaking_as` builds one for it and `KafkaTransport::configured_as` reads its Location's settings, both given its `Technology` — the name it answers to and writes its origins under, the package its refusals speak in, its schemes, and whether a send's target may name a broker bare (`Naming`). Sending, receiving, acknowledging, security and the loopback are then this crate's, written once; the redpanda technology holds one speaking as Redpanda and adds only its Admin API's check before a receive.
 
 ## Record headers, and the event capability's wire events
 
@@ -91,16 +95,16 @@ beyond the plain wake's.
 
 | setting | side | default | what it sets |
 | --- | --- | --- | --- |
-| `topic` | both | required | the topic fetched from, or produced to |
+| `topic` | both | required | the topic fetched from, and produced to where a target names none |
 | `partition` | both | optional | the partition fetched and produced to; 0 if absent |
-| `offset` | receive | optional | where the first receive reads from; the beginning if absent |
+| `offset` | receive | optional | where fetching starts; the partition's beginning if absent |
 | `timeout` | both | optional | the wait on a stalled broker; unbounded if absent |
 | `tls` | both | false | whether every broker connection is Xmip's TLS |
 | `tls_name` | both | optional | the name a broker's certificate must carry |
 | `sasl` | both | optional | the SASL mechanism: PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512 |
 | `user` | both | optional | the user PLAIN and SCRAM log in as |
 
-The four that secure a connection are `declaration::SECURITY`, said once for every technology speaking Kafka on the wire: the redpanda technology's declaration takes them from here.
+What the transport reads is said once for every technology speaking Kafka on the wire — `declaration::TOPIC`, `PARTITION`, `OFFSET` and `TIMEOUT`, and the four that secure a connection, `declaration::SECURITY` — and the redpanda technology's declaration takes them from here.
 
 ## Not built yet
 
