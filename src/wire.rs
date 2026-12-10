@@ -11,7 +11,7 @@ use std::io::Read;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 pub const API_PRODUCE: i16 = 0;
 pub const API_FETCH: i16 = 1;
@@ -78,25 +78,6 @@ impl<'a> Kafka<'a> for Cursor<'a> {
     }
 }
 
-/// `length` as the prefix `T` that counts it on the wire, or the refusal: a
-/// prefix that says other than the bytes after it is never written. `field`
-/// names what is counted, `"a string"`, `"an array"`.
-///
-/// # Errors
-/// Where `length` is more than `T` holds.
-#[expect(
-    clippy::map_err_ignore,
-    reason = "a TryFromIntError says only that the length did not fit, which the message says \
-              with the length"
-)]
-pub(crate) fn prefix<T: TryFrom<usize>>(length: usize, field: &str) -> Result<T> {
-    T::try_from(length).map_err(|_| {
-        protocol_error(format!(
-            "{field} of {length} is more than its length prefix holds"
-        ))
-    })
-}
-
 /// `bytes` over what `out` holds from `at` on: a length or a checksum
 /// known only once what it counts is written behind it.
 ///
@@ -112,8 +93,8 @@ pub(crate) fn fill<const N: usize>(out: &mut [u8], at: usize, bytes: [u8; N]) ->
 }
 
 /// Kafka's own fields, written beside codec's writer: each length only
-/// where it fits its prefix ([`prefix`]), so the prefix always says what
-/// follows.
+/// where it fits its prefix ([`fitting`]), so the prefix always says what
+/// follows: one that says other than the bytes after it is never written.
 pub trait KafkaWrite {
     /// A nullable string: `None` is length -1.
     ///
@@ -138,7 +119,7 @@ impl KafkaWrite for Vec<u8> {
     fn nullable_string(&mut self, value: Option<&str>) -> Result<&mut Self> {
         Ok(match value {
             Some(text) => self
-                .i16_be(prefix(text.len(), "a string")?)
+                .i16_be(fitting(text.len(), "a string over its two-byte length")?)
                 .bytes(text.as_bytes()),
             None => self.i16_be(-1),
         })
@@ -146,13 +127,15 @@ impl KafkaWrite for Vec<u8> {
 
     fn nullable_bytes(&mut self, value: Option<&[u8]>) -> Result<&mut Self> {
         Ok(match value {
-            Some(bytes) => self.i32_be(prefix(bytes.len(), "bytes")?).bytes(bytes),
+            Some(bytes) => self
+                .i32_be(fitting(bytes.len(), "bytes over their four-byte length")?)
+                .bytes(bytes),
             None => self.i32_be(-1),
         })
     }
 
     fn count(&mut self, count: usize) -> Result<&mut Self> {
-        Ok(self.i32_be(prefix(count, "an array")?))
+        Ok(self.i32_be(fitting(count, "an array over its four-byte count")?))
     }
 }
 
@@ -198,7 +181,7 @@ fn sized(header: usize, body: &[u8]) -> Result<Vec<u8>> {
     // Past what a usize holds is past what the prefix does.
     let size = header.saturating_add(body.len());
     let mut out = Vec::with_capacity(size.saturating_add(4));
-    out.i32_be(prefix(size, "a message")?);
+    out.i32_be(fitting(size, "a message over its four-byte size")?);
     Ok(out)
 }
 
@@ -212,14 +195,7 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Vec<u8>>> {
     let Some(size) = net::read::header::<4>(reader, "a message size")? else {
         return Ok(None);
     };
-    let size = i32::from_be_bytes(size);
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the size did not fit, which the message says \
-                  with the size"
-    )]
-    let size = usize::try_from(size)
-        .map_err(|_| protocol_error(format!("a negative message size, {size}")))?;
+    let size: usize = fitting(i32::from_be_bytes(size), "a negative message size")?;
     net::ceiling::within(size, MAX_MESSAGE, "Xmip reads in one message")?;
     Ok(Some(net::read::exact(reader, size, "a message")?))
 }
@@ -323,14 +299,22 @@ mod tests {
         let error = out
             .nullable_string(Some(&"x".repeat(32_768)))
             .expect_err("over what an INT16 counts");
-        assert!(error.message.contains("a string of 32768"), "{error}");
+        assert!(
+            error
+                .message
+                .contains("a string over its two-byte length: 32768"),
+            "{error}"
+        );
         assert!(!error.retryable);
         assert!(
             out.is_empty(),
             "no prefix that says other than what follows"
         );
         let error = out.count(usize::MAX).expect_err("over what an INT32 holds");
-        assert!(error.message.contains("length prefix"), "{error}");
+        assert!(
+            error.message.contains("an array over its four-byte count"),
+            "{error}"
+        );
         assert!(out.is_empty(), "no count that says other than what follows");
     }
 }

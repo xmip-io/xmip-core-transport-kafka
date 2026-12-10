@@ -94,7 +94,7 @@ pub use security::Security;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
-use transport::error::Result;
+use transport::error::{Result, fitting};
 #[cfg(feature = "default")]
 use transport::listening::{Accepting, Listening};
 #[cfg(feature = "default")]
@@ -255,15 +255,7 @@ impl Configured for KafkaTransport {
         let security = Security::read(env!("CARGO_PKG_NAME"), settings)?;
         let mut transport = Self::new(address, settings.text("topic")).secured_by(security);
         if let Some(partition) = settings.optional_integer("partition") {
-            #[expect(
-                clippy::map_err_ignore,
-                reason = "configuration is refused in words, the partition named, never a panic"
-            )]
-            let partition = i32::try_from(partition).map_err(|_| {
-                transport::TransportError::permanent(format!(
-                    "partition {partition} is past what Kafka numbers"
-                ))
-            })?;
+            let partition = fitting(partition, "a partition past what Kafka numbers")?;
             transport = transport.on_partition(partition);
         }
         if let Some(offset) = settings.optional_integer("offset") {

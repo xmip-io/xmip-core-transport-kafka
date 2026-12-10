@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, TransportError, classify, protocol_error};
+use transport::error::{Result, TransportError, classify, fitting, protocol_error};
 use transport::pool::{Pooled, alive};
 use transport::socket;
 
 use crate::records::{Entry, Record, batch_most, decode_batches, put_batch};
 use crate::security::{Duplex, Security};
 use crate::wire::{
-    API_FETCH, API_METADATA, API_PRODUCE, Kafka, KafkaWrite, fill, prefix, read_message, request,
+    API_FETCH, API_METADATA, API_PRODUCE, Kafka, KafkaWrite, fill, read_message, request,
 };
 
 /// The `acks` a produce asks for: -1, every in-sync replica has the record
@@ -232,7 +232,10 @@ impl Client {
             .i32_be(0); // the batch's size, filled in below
         let at = body.len();
         put_batch(&mut body, 0, &entries)?;
-        let size: i32 = prefix(body.len().saturating_sub(at), "bytes")?;
+        let size: i32 = fitting(
+            body.len().saturating_sub(at),
+            "a batch over its four-byte size",
+        )?;
         fill(&mut body, at.saturating_sub(4), size.to_be_bytes())?;
         let answer = self.call(API_PRODUCE, 3, &body)?;
         let mut reader = Cursor::new(&answer);

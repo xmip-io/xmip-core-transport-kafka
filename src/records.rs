@@ -13,9 +13,9 @@ use codec::crc::CRC_32_ISCSI;
 use codec::cursor::Cursor;
 use codec::varint::{MAX_LENGTH, unzigzag, zigzag};
 use codec::writer::ByteWriter;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
-use crate::wire::{fill, prefix};
+use crate::wire::fill;
 
 /// A record header: its key and its value. A null value — length -1 on
 /// the wire — is read as an empty one.
@@ -88,7 +88,8 @@ impl<'a> From<&'a Record> for Entry<'a> {
 /// `value` zig-zagged, as a record's fields carry a signed integer: a
 /// length or a delta, `field` naming it.
 fn signed(value: usize, field: &str) -> Result<u64> {
-    Ok(zigzag(prefix(value, field)?))
+    let value: i64 = fitting(value, format_args!("{field} past what a varint holds"))?;
+    Ok(zigzag(value))
 }
 
 /// The bytes of a batch's header: its base offset and its length, the
@@ -138,7 +139,7 @@ fn write_batch(
     base_offset: i64,
     records: &[Entry<'_>],
 ) -> Result<()> {
-    let count: i32 = prefix(records.len(), "a batch's records")?;
+    let count: i32 = fitting(records.len(), "a batch's records over its four-byte count")?;
     out.reserve(batch_most(records));
     // The length and the CRC count what follows them: zeros hold their
     // places until that is written.
@@ -187,7 +188,10 @@ fn write_batch(
     // the CRC from the attributes on, 21 bytes in. The header was written
     // above, so neither subtraction saturates.
     let written = out.len().saturating_sub(start);
-    let length: i32 = prefix(written.saturating_sub(12), "a batch")?;
+    let length: i32 = fitting(
+        written.saturating_sub(12),
+        "a batch over its four-byte length",
+    )?;
     fill(out, start.saturating_add(8), length.to_be_bytes())?;
     let checked = out.get(start.saturating_add(21)..).unwrap_or_default();
     let crc = CRC_32_ISCSI.checksum(checked);
@@ -200,17 +204,12 @@ fn write_batch(
 /// A batch that breaks off, a magic that is not 2, a CRC that does not
 /// check, a record that runs past its length, a record whose offset is past
 /// what an `INT64` holds, or a header key that is not UTF-8.
-#[expect(
-    clippy::map_err_ignore,
-    reason = "a TryFromIntError says only that a length was negative, which the message says"
-)]
 pub fn decode_batches(bytes: &[u8]) -> Result<Vec<Record>> {
     let mut records = Vec::new();
     let mut batches = Cursor::new(bytes);
     while batches.remaining().len() >= 12 {
         let base_offset = batches.i64_be()?;
-        let length = usize::try_from(batches.i32_be()?)
-            .map_err(|_| protocol_error("a negative batch length"))?;
+        let length: usize = fitting(batches.i32_be()?, "a negative batch length")?;
         let mut batch = Cursor::new(batches.take(length)?);
         batch.skip(4)?; // partition leader epoch
         if batch.byte()? != 2 {
@@ -225,8 +224,7 @@ pub fn decode_batches(bytes: &[u8]) -> Result<Vec<Record>> {
         body.skip(36)?; // attributes to base sequence
         let count = usize::try_from(body.i32_be()?).unwrap_or(0);
         for _ in 0..count {
-            let length = usize::try_from(unzigzag(body.varint()?))
-                .map_err(|_| protocol_error("a negative record length"))?;
+            let length: usize = fitting(unzigzag(body.varint()?), "a negative record length")?;
             let mut record = Cursor::new(body.take(length)?);
             record.skip(1)?; // attributes
             record.varint()?; // timestamp delta
