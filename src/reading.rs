@@ -101,6 +101,7 @@ impl Reading {
                     self.acknowledgement(before, after),
                 )
                 .detected()
+                .with_record(&["kafka", origin, &offset.to_string()])
                 .with_headers(Headers::of("kafka").octets(record.headers)),
             );
             before = after;

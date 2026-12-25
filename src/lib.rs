@@ -615,6 +615,7 @@ mod tests {
                 let mut arrived = 0;
                 for _ in 0..RECEIVES {
                     for record in near.receive()? {
+                        assert!(record.source_record().is_some());
                         record.taken()?;
                         arrived += 1;
                     }
