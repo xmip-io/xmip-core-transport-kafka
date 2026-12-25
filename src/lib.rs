@@ -229,13 +229,10 @@ impl KafkaTransport {
     /// # Errors
     /// Where no broker could be reached or the topic has no leader.
     pub fn connect(&self) -> Result<Client> {
-        Client::to_leader(
-            &self.bootstrap,
-            &self.topic,
-            &self.client,
-            self.timeout,
-            &self.security,
-        )
+        let mut client =
+            Client::secured(&self.bootstrap, &self.client, self.timeout, &self.security)?;
+        client.follow(&self.topic, self.partition, self.timeout)?;
+        Ok(client)
     }
 
     /// Bind as the far end clients connect to, and report the address.
@@ -267,10 +264,11 @@ impl KafkaTransport {
     /// there is one, on the connection kept for its broker.
     fn produce(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
         let (broker, topic) = self.resolve(target);
-        self.producers.exchange(
+        self.producers.exchange_once(
             broker,
             || Client::secured(broker, &self.client, self.timeout, &self.security),
             |client| {
+                client.follow(topic, self.partition, self.timeout)?;
                 client
                     .produce(topic, self.partition, key.map(str::as_bytes), bytes)
                     .map(|_| ())
@@ -333,6 +331,23 @@ impl Transport for KafkaTransport {
         Directions::BOTH
     }
 
+    fn checkpoint_scope(&self) -> Option<Vec<String>> {
+        Some(vec![
+            self.technology.name.to_string(),
+            self.bootstrap.clone(),
+            self.topic.clone(),
+            self.partition.to_string(),
+        ])
+    }
+    fn restore_position(&self, position: &str) -> Result<()> {
+        let offset = position
+            .parse::<i64>()
+            .ok()
+            .filter(|v| *v >= 0)
+            .ok_or_else(|| transport::TransportError::permanent("invalid Kafka position"))?;
+        self.reading.set(offset);
+        Ok(())
+    }
     fn arrivals(&self) -> transport::Arrivals {
         transport::Arrivals::Ordered("a cursor moves only contiguously")
     }
@@ -394,6 +409,16 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    #[test]
+    fn a_replacement_reader_restores_the_published_position() {
+        let reader = KafkaTransport::new("broker", "orders");
+        let position = "105";
+        assert!(reader.checkpoint_scope().is_some());
+        reader.restore_position(position).expect("restore");
+        assert!(reader.restore_position("invalid").is_err());
+        assert_eq!(reader.cursor(), 105);
     }
 
     #[test]
@@ -653,11 +678,15 @@ mod tests {
         let far_end = KafkaTransport::new("127.0.0.1:0", "orders").timing_out_after(secs(5));
         let (listener, address) = far_end.bind().expect("binding");
         let near = Arc::new(KafkaTransport::new(address, "orders").timing_out_after(secs(5)));
+        // The last send starts after the peer closed. Racing the close
+        // would test an ambiguous write, which must never be auto-replayed.
+        let (closed, wait) = std::sync::mpsc::channel();
         let sending = Arc::clone(&near);
         let sender = std::thread::spawn(move || {
             for n in 0..SENDS {
                 sending.send("orders", n.to_string().as_bytes())?;
             }
+            wait.recv().expect("broker closed");
             sending.send("orders", b"after the close")
         });
         // One connection for every produce: one session accepted.
@@ -667,6 +696,7 @@ mod tests {
             assert_eq!(produced.bytes, n.to_string().as_bytes());
         }
         drop(session);
+        closed.send(()).expect("notify sender");
         let mut again = far_end.accept_one(&listener).expect("a new connection");
         let last = again.next_produce().expect("produce").expect("one");
         assert_eq!(last.bytes, b"after the close");

@@ -16,7 +16,7 @@ use transport::error::{Result, TransportError, classify, fitting, protocol_error
 use transport::pool::{Pooled, alive};
 use transport::socket;
 
-use crate::records::{Entry, Record, batch_most, decode_batches, put_batch};
+use crate::records::{Entry, Record, batch_most, fetched, put_batch};
 use crate::security::{Duplex, Security};
 use crate::wire::{
     API_FETCH, API_METADATA, API_PRODUCE, Kafka, KafkaWrite, fill, read_message, request,
@@ -53,6 +53,8 @@ pub struct Client {
     /// reading: before its lifetime ends (KIP-368).
     pub(crate) renew_at: Option<i128>,
     correlation: i32,
+    destination: String,
+    route: Option<(String, i32)>,
 }
 
 /// The connection has no `Debug`; a client is shown by its name, how it is
@@ -103,6 +105,8 @@ impl Client {
             security: Arc::clone(security),
             renew_at: None,
             correlation: 0,
+            destination: broker.to_owned(),
+            route: None,
         };
         if let Some(sasl) = security.sasl {
             client.log_in(sasl)?;
@@ -118,8 +122,7 @@ impl Client {
     }
 
     /// Connect to the leader of `topic`'s partitions, asking `bootstrap`
-    /// who that is: the connection to `bootstrap` itself where it leads or
-    /// names no leader. The one leader lookup, for kafka and redpanda both.
+    /// who that is: the connection to `bootstrap` itself where it leads for partition zero. The one leader lookup, for kafka and redpanda both.
     ///
     /// # Errors
     /// Where no broker could be reached or the topic has no leader.
@@ -131,11 +134,34 @@ impl Client {
         security: &Arc<Security>,
     ) -> Result<Self> {
         let mut near = Self::secured(bootstrap, client, timeout, security)?;
-        let metadata = near.metadata(topic)?;
-        if metadata.leader.is_empty() || metadata.leader == bootstrap {
-            return Ok(near);
+        near.follow(topic, 0, timeout)?;
+        Ok(near)
+    }
+
+    /// Keep a connection for the selected partition. A rejected exchange
+    /// leaves the pool, so the next attempt consults metadata again.
+    pub(crate) fn follow(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        timeout: Option<Duration>,
+    ) -> Result<()> {
+        if self
+            .route
+            .as_ref()
+            .is_some_and(|(name, n)| name == topic && *n == partition)
+        {
+            return Ok(());
         }
-        Self::secured(&metadata.leader, client, timeout, security)
+        let leader = self.for_partition(topic, partition)?.leader;
+        if leader.is_empty() {
+            return Err(TransportError::retryable("no partition leader available"));
+        }
+        if leader != self.destination {
+            *self = Self::secured(&leader, &self.name, timeout, &self.security)?;
+        }
+        self.route = Some((topic.to_owned(), partition));
+        Ok(())
     }
 
     /// Metadata v1 for `topic`.
@@ -143,19 +169,32 @@ impl Client {
     /// # Errors
     /// Where the broker went away, or answered an error for the topic.
     pub fn metadata(&mut self, topic: &str) -> Result<TopicMetadata> {
+        self.for_partition(topic, 0)
+    }
+
+    fn for_partition(&mut self, topic: &str, wanted: i32) -> Result<TopicMetadata> {
         self.renewed()?;
         // The count and the topic's length take 6 bytes.
         let mut body = Vec::with_capacity(topic.len().saturating_add(6));
         body.count(1)?.nullable_string(Some(topic))?;
         let answer = self.call(API_METADATA, 1, &body)?;
-        let mut reader = Cursor::new(&answer);
+        Self::decode_metadata(topic, wanted, &answer)
+    }
+
+    fn decode_metadata(topic: &str, wanted: i32, answer: &[u8]) -> Result<TopicMetadata> {
+        let mut reader = Cursor::new(answer);
         let mut brokers = Vec::new();
         for _ in 0..reader.count()? {
             let node = reader.i32_be()?;
             let host = reader.nullable_string()?.unwrap_or_default();
             let port = reader.i32_be()?;
             reader.nullable_string()?; // rack
-            brokers.push((node, format!("{host}:{port}")));
+            let address = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            brokers.push((node, address));
         }
         reader.i32_be()?; // controller
         let mut metadata = None;
@@ -166,7 +205,7 @@ impl Client {
             let mut partitions = Vec::new();
             let mut leader = String::new();
             for _ in 0..reader.count()? {
-                reader.i16_be()?; // partition error
+                let partition_error = reader.i16_be()?;
                 let partition = reader.i32_be()?;
                 let leader_node = reader.i32_be()?;
                 for _ in 0..reader.count()? {
@@ -175,7 +214,10 @@ impl Client {
                 for _ in 0..reader.count()? {
                     reader.i32_be()?; // isr
                 }
-                if partition == 0 {
+                if partition == wanted && name == topic {
+                    if partition_error != 0 {
+                        return Err(broker_error(partition_error, "partition metadata"));
+                    }
                     leader = brokers
                         .iter()
                         .find(|(node, _)| *node == leader_node)
@@ -296,7 +338,7 @@ impl Client {
         if error != 0 {
             return Err(broker_error(error, "the fetch"));
         }
-        decode_batches(set)
+        fetched(set)
     }
 
     /// One request and its answer, past the correlation ID.
@@ -344,5 +386,43 @@ pub(crate) fn broker_error(code: i16, what: &str) -> TransportError {
     match code {
         3 | 5 | 6 | 7 | 8 | 9 | 13 | 14 | 15 | 16 | 19 | 20 => TransportError::retryable(message),
         _ => TransportError::permanent(message),
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    #[test]
+    fn metadata_selects_the_leader_of_the_requested_partition() {
+        let result = partition_metadata().expect("metadata");
+        assert_eq!(result.leader, "broker:9002");
+    }
+
+    fn partition_metadata() -> Result<TopicMetadata> {
+        let mut answer = Vec::new();
+        answer.count(2)?;
+        for node in 1..=2 {
+            answer
+                .i32_be(node)
+                .nullable_string(Some("broker"))?
+                .i32_be(9000 + node)
+                .nullable_string(None)?;
+        }
+        answer
+            .i32_be(1)
+            .count(1)?
+            .i16_be(0)
+            .nullable_string(Some("orders"))?
+            .i8(0)
+            .count(2)?;
+        for partition in 0..=1 {
+            answer
+                .i16_be(0)
+                .i32_be(partition)
+                .i32_be(partition + 1)
+                .count(0)?
+                .count(0)?;
+        }
+        Client::decode_metadata("orders", 1, &answer)
     }
 }

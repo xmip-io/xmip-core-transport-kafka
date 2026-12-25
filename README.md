@@ -41,13 +41,13 @@ Every produce asks for `acks=-1` (`client::ALL_IN_SYNC_REPLICAS`): the broker an
 
 ## Receiving
 
-A Receive Location fetches on a connection found and connected on its first receive and kept: the leader the bootstrap broker names for the topic's partition 0, or the bootstrap broker itself where it leads or names none (`Client::to_leader`). The offset it reads from is the transport's cursor. A connection the broker closed is replaced, and the leader asked again. An arrival's origin carries what the fetch knew: `kafka://broker/orders/0?offset=41`.
+A Receive Location fetches on a connection found and connected on its first receive and kept: the leader the bootstrap broker names for the configured partition. Send also follows partition metadata. A missing leader is retryable. A failed connection leaves the pool so the next attempt refreshes metadata. Produce is never replayed by the pool after a lost reply. The offset it reads from is the transport's cursor. A connection the broker closed is replaced, and the leader asked again. An arrival's origin carries what the fetch knew: `kafka://broker/orders/0?offset=41`.
 
 Each record is handed up once (`reading::Reading`). A Fetch answers whole record batches, so it may return records below the offset asked for; those are skipped. The next receive fetches past what was handed up, not from the cursor, since the runtime asks a waiting Location again while what it handed up is still in its receive cycle; a failed record, or one dropped untold, moves that mark back, so it and those after it are fetched again. Each acknowledgement moves the cursor from where the record before it ended, so the gaps a compacted topic leaves are crossed.
 
 ## Acknowledgement
 
-A fetched record is acknowledged after the runtime's whole receive cycle, not as it is fetched: `Accepted` moves the cursor past the record, and only where the cursor stands at it, so it advances contiguously (`transport::contiguous::Contiguous`); `Refused` moves it the same way, since a log has no place to reject a record into and a refused record is not read again (the runtime audited the refusal); `Failed` leaves the cursor, and the failed record and those after it are fetched again — at least once, never a skip. This crate keeps no consumer group, so the acknowledgement is an in-memory step with no broker round trip, and a Location that starts again reads again from its configured offset.
+A fetched record is acknowledged after the runtime's whole receive cycle, not as it is fetched: `Accepted` moves the cursor past the record, and only where the cursor stands at it, so it advances contiguously (`transport::contiguous::Contiguous`); `Refused` moves it the same way, since a log has no place to reject a record into and the current reader skips a refused record (the runtime audited the refusal); `Failed` leaves the cursor, and the failed record and those after it are fetched again — at least once, never a skip. The configured offset starts a Location with no checkpoint.
 
 ## The deduplication key
 
@@ -115,3 +115,12 @@ What the transport reads is said once for every technology speaking Kafka on the
 
 The included workflow is manual-only and calls the versioned shared workflow at
 `xmip-io/.github@v1`.
+
+## Recovery
+
+Xmip reads one record at a time for this ordered source. The Ledger commits
+the next read position with the Message and its source receipt. A replacement
+node restores that position for the same cluster, Receive Port, Location and
+broker coordinates. Failed publications leave it unchanged. A refusal advances
+only the live reader and can recur after restart until a later publication.
+Standalone transport calls keep their own in-memory cursor.

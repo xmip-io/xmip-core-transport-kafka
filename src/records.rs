@@ -205,11 +205,24 @@ fn write_batch(
 /// check, a record that runs past its length, a record whose offset is past
 /// what an `INT64` holds, or a header key that is not UTF-8.
 pub fn decode_batches(bytes: &[u8]) -> Result<Vec<Record>> {
+    decode_set(bytes, false)
+}
+
+// Fetch can end between batches or partway through the last one. Only
+// complete batches advance the offset. Produce remains strictly framed.
+pub(crate) fn fetched(bytes: &[u8]) -> Result<Vec<Record>> {
+    decode_set(bytes, true)
+}
+
+fn decode_set(bytes: &[u8], fetch: bool) -> Result<Vec<Record>> {
     let mut records = Vec::new();
     let mut batches = Cursor::new(bytes);
     while batches.remaining().len() >= 12 {
         let base_offset = batches.i64_be()?;
         let length: usize = fitting(batches.i32_be()?, "a negative batch length")?;
+        if fetch && length > batches.remaining().len() {
+            break;
+        }
         let mut batch = Cursor::new(batches.take(length)?);
         batch.skip(4)?; // partition leader epoch
         if batch.byte()? != 2 {
@@ -303,7 +316,11 @@ mod tests {
         assert_eq!(records[2].value, None);
         assert!(records.iter().all(|record| record.headers.is_empty()));
         let third = encode_batch(13, &[Entry::new(None, Some(b"third"))]).expect("encoded");
+        let first = batch.len();
         let two = [batch, third].concat();
+        for end in first..two.len() {
+            assert_eq!(fetched(&two[..end]).expect("prefix").len(), 3);
+        }
         let records = decode_batches(&two).expect("decode two");
         assert_eq!(records.len(), 4);
         assert_eq!(records[3].offset, 13);
