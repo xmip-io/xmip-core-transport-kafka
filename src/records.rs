@@ -6,15 +6,18 @@
 //! CRC-32C (`CRC_32_ISCSI`) are codec's. A record carries its headers
 //! after its value — a count, then each key and value behind its length —
 //! which is where the wire event's Kafka binding puts an event's `ce_`
-//! attributes and its `content-type`. Nothing was written there, and
-//! nothing read, until 2026-09-26.
+//! attributes and its `content-type`. Records a producer compressed are
+//! decompressed as they are read (`crate::compression`).
+
+mod decoding;
 
 use codec::crc::CRC_32_ISCSI;
-use codec::cursor::Cursor;
-use codec::varint::{MAX_LENGTH, unzigzag, zigzag};
+use codec::varint::{MAX_LENGTH, zigzag};
 use codec::writer::ByteWriter;
-use transport::error::{Result, fitting, protocol_error};
+use transport::error::{Result, fitting};
 
+pub(crate) use self::decoding::{Aborted, fetched};
+pub use self::decoding::{Fetched, decode_batches};
 use crate::wire::fill;
 
 /// A record header: its key and its value. A null value — length -1 on
@@ -85,6 +88,37 @@ impl<'a> From<&'a Record> for Entry<'a> {
     }
 }
 
+/// Who produced a batch and where it stands among theirs: what a broker
+/// tells a batch produced again by, and appends it once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    /// The producer id a broker gave.
+    pub producer: i64,
+    pub epoch: i16,
+    /// The first record's number among what the producer produced to its
+    /// partition.
+    pub sequence: i32,
+}
+
+impl Stamp {
+    /// No producer's: the broker appends the batch however often it comes.
+    pub const NONE: Self = Self {
+        producer: -1,
+        epoch: -1,
+        sequence: -1,
+    };
+
+    /// The stamp of the batch after a batch of one record: the sequence
+    /// after the last an INT32 holds is 0, as Kafka counts it.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self {
+            sequence: self.sequence.checked_add(1).unwrap_or(0),
+            ..self
+        }
+    }
+}
+
 /// `value` zig-zagged, as a record's fields carry a signed integer: a
 /// length or a delta, `field` naming it.
 fn signed(value: usize, field: &str) -> Result<u64> {
@@ -96,6 +130,9 @@ fn signed(value: usize, field: &str) -> Result<u64> {
 /// partition leader epoch, the magic and the CRC, then the attributes to
 /// the record count.
 const BATCH_HEADER: usize = 61;
+
+/// The time of a batch that says none.
+const UNTIMED: i64 = -1;
 
 /// The most bytes a batch of `records` takes: what [`put_batch`] reserves.
 #[must_use]
@@ -112,20 +149,27 @@ pub fn batch_most(records: &[Entry<'_>]) -> usize {
 /// More records, or a longer batch, than its `INT32` prefix holds.
 pub fn encode_batch(base_offset: i64, records: &[Entry<'_>]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    put_batch(&mut out, base_offset, records)?;
+    put_batch(&mut out, base_offset, records, Stamp::NONE, UNTIMED)?;
     Ok(out)
 }
 
 /// One batch of `records`, key, value and headers each, starting at
-/// `base_offset`, written after what `out` holds: a request takes the batch
+/// `base_offset`, stamped `stamp`, created at `created`, in milliseconds since
+/// 1970, written after what `out` holds: a request takes the batch
 /// where it goes, rather than a copy of one written apart.
 ///
 /// # Errors
 /// More records, or a longer batch, than its `INT32` prefix holds; `out`
 /// is then as it was.
-pub fn put_batch(out: &mut Vec<u8>, base_offset: i64, records: &[Entry<'_>]) -> Result<()> {
+pub fn put_batch(
+    out: &mut Vec<u8>,
+    base_offset: i64,
+    records: &[Entry<'_>],
+    stamp: Stamp,
+    created: i64,
+) -> Result<()> {
     let start = out.len();
-    let put = write_batch(out, start, base_offset, records);
+    let put = write_batch(out, start, (base_offset, stamp, created), records);
     if put.is_err() {
         out.truncate(start);
     }
@@ -136,7 +180,7 @@ pub fn put_batch(out: &mut Vec<u8>, base_offset: i64, records: &[Entry<'_>]) -> 
 fn write_batch(
     out: &mut Vec<u8>,
     start: usize,
-    base_offset: i64,
+    (base_offset, stamp, created): (i64, Stamp, i64),
     records: &[Entry<'_>],
 ) -> Result<()> {
     let count: i32 = fitting(records.len(), "a batch's records over its four-byte count")?;
@@ -150,11 +194,11 @@ fn write_batch(
         .u32_be(0) // the CRC, filled in below
         .i16_be(0) // attributes: no compression
         .i32_be(count.saturating_sub(1).max(0)) // the last offset delta
-        .i64_be(0) // first timestamp
-        .i64_be(0) // max timestamp
-        .i64_be(-1) // producer id
-        .i16_be(-1) // producer epoch
-        .i32_be(-1) // base sequence
+        .i64_be(created) // first timestamp
+        .i64_be(created) // max timestamp
+        .i64_be(stamp.producer)
+        .i16_be(stamp.epoch)
+        .i32_be(stamp.sequence)
         .i32_be(count);
     // A record goes behind its length, so it is written here first: one
     // buffer for the batch, as long as its longest record.
@@ -198,98 +242,17 @@ fn write_batch(
     fill(out, start.saturating_add(17), crc.to_be_bytes())
 }
 
-/// Every record in `bytes`, one batch after another.
-///
-/// # Errors
-/// A batch that breaks off, a magic that is not 2, a CRC that does not
-/// check, a record that runs past its length, a record whose offset is past
-/// what an `INT64` holds, or a header key that is not UTF-8.
-pub fn decode_batches(bytes: &[u8]) -> Result<Vec<Record>> {
-    decode_set(bytes, false)
-}
+/// The attribute bit of a batch within its producer's transaction.
+const TRANSACTIONAL: i16 = 0x10;
 
-// Fetch can end between batches or partway through the last one. Only
-// complete batches advance the offset. Produce remains strictly framed.
-pub(crate) fn fetched(bytes: &[u8]) -> Result<Vec<Record>> {
-    decode_set(bytes, true)
-}
-
-fn decode_set(bytes: &[u8], fetch: bool) -> Result<Vec<Record>> {
-    let mut records = Vec::new();
-    let mut batches = Cursor::new(bytes);
-    while batches.remaining().len() >= 12 {
-        let base_offset = batches.i64_be()?;
-        let length: usize = fitting(batches.i32_be()?, "a negative batch length")?;
-        if fetch && length > batches.remaining().len() {
-            break;
-        }
-        let mut batch = Cursor::new(batches.take(length)?);
-        batch.skip(4)?; // partition leader epoch
-        if batch.byte()? != 2 {
-            return Err(protocol_error("a batch that is not format version 2"));
-        }
-        let crc = batch.u32_be()?;
-        let body = batch.take_rest();
-        if CRC_32_ISCSI.checksum(body) != crc {
-            return Err(protocol_error("a batch CRC that does not check"));
-        }
-        let mut body = Cursor::new(body);
-        body.skip(36)?; // attributes to base sequence
-        let count = usize::try_from(body.i32_be()?).unwrap_or(0);
-        for _ in 0..count {
-            let length: usize = fitting(unzigzag(body.varint()?), "a negative record length")?;
-            let mut record = Cursor::new(body.take(length)?);
-            record.skip(1)?; // attributes
-            record.varint()?; // timestamp delta
-            let offset_delta = unzigzag(record.varint()?);
-            let offset = base_offset.checked_add(offset_delta).ok_or_else(|| {
-                protocol_error(format!(
-                    "a record {offset_delta} from offset {base_offset}, past what an INT64 holds"
-                ))
-            })?;
-            let key = field(&mut record)?;
-            let value = field(&mut record)?;
-            let headers = headers(&mut record)?;
-            records.push(Record {
-                offset,
-                key,
-                value,
-                headers,
-            });
-        }
-    }
-    Ok(records)
-}
-
-/// A record's key or value: a zig-zagged length, -1 being `None`.
-fn field(record: &mut Cursor<'_>) -> Result<Option<Vec<u8>>> {
-    let Ok(length) = usize::try_from(unzigzag(record.varint()?)) else {
-        return Ok(None);
-    };
-    Ok(Some(record.take(length)?.to_vec()))
-}
-
-/// A record's headers: a zig-zagged count, then each key and value. A
-/// record that ends before its count — written before format 2 settled on
-/// headers — has none.
-fn headers(record: &mut Cursor<'_>) -> Result<Vec<Header>> {
-    if record.is_empty() {
-        return Ok(Vec::new());
-    }
-    let count = usize::try_from(unzigzag(record.varint()?)).unwrap_or(0);
-    let mut headers = Vec::with_capacity(count.min(64));
-    for _ in 0..count {
-        let key = field(record)?.unwrap_or_default();
-        let key = String::from_utf8(key).map_err(|unread| {
-            protocol_error(format!("a record header key that is not UTF-8: {unread}"))
-        })?;
-        headers.push((key, field(record)?.unwrap_or_default()));
-    }
-    Ok(headers)
-}
+/// The attribute bit of a control batch: a transaction's marker, whose
+/// records are the broker's and no producer's.
+const CONTROL: i16 = 0x20;
 
 #[cfg(test)]
 mod tests {
+    use super::decoding::headers;
+    use codec::cursor::Cursor;
     use std::assert_matches;
 
     use super::*;
@@ -319,7 +282,8 @@ mod tests {
         let first = batch.len();
         let two = [batch, third].concat();
         for end in first..two.len() {
-            assert_eq!(fetched(&two[..end]).expect("prefix").len(), 3);
+            let prefix = fetched(&two[..end], Vec::new()).expect("prefix");
+            assert_eq!((prefix.records.len(), prefix.next), (3, 13));
         }
         let records = decode_batches(&two).expect("decode two");
         assert_eq!(records.len(), 4);
@@ -360,7 +324,7 @@ mod tests {
             Entry::new(None, Some(&[0; 300])),
         ];
         let mut out = b"held".to_vec();
-        put_batch(&mut out, 7, &entries).expect("put");
+        put_batch(&mut out, 7, &entries, Stamp::NONE, UNTIMED).expect("put");
         let alone = encode_batch(7, &entries).expect("encoded");
         assert_eq!(out, [&b"held"[..], &alone].concat());
         assert!(alone.len() <= batch_most(&entries), "{}", alone.len());
@@ -417,6 +381,76 @@ mod tests {
         let error = decode_batches(&batch[..batch.len() - 3]).expect_err("cut");
         assert!(error.message.contains("runs past"), "{}", error.message);
         assert!(!error.retryable);
+    }
+
+    /// `batch` with `attributes` for its own, and its CRC over them.
+    fn attributed(mut batch: Vec<u8>, attributes: i16) -> Vec<u8> {
+        batch[21..23].copy_from_slice(&attributes.to_be_bytes());
+        let crc = CRC_32_ISCSI.checksum(&batch[21..]);
+        batch[17..21].copy_from_slice(&crc.to_be_bytes());
+        batch
+    }
+
+    #[test]
+    fn a_control_batch_hands_up_nothing_and_the_next_fetch_reads_past_it() {
+        let one =
+            |at, value: &[u8]| encode_batch(at, &[Entry::new(None, Some(value))]).expect("encoded");
+        let set = [one(4, b"kept"), attributed(one(5, b"marker"), 0x30)].concat();
+        let read = fetched(&set, Vec::new()).expect("read");
+        assert_eq!(read.records.len(), 1);
+        assert_eq!((read.records[0].offset, read.next), (4, 6));
+    }
+
+    #[test]
+    fn an_aborted_transactions_records_are_left_out_to_its_producers_marker() {
+        let one = |at, producer, attributes| {
+            let stamp = Stamp {
+                producer,
+                epoch: 0,
+                sequence: 0,
+            };
+            let mut out = Vec::new();
+            put_batch(&mut out, at, &[Entry::new(None, Some(b"v"))], stamp, 0).expect("written");
+            attributed(out, attributes)
+        };
+        let (within, marker) = (TRANSACTIONAL, TRANSACTIONAL | CONTROL);
+        let set = [
+            one(0, 7, within), // committed
+            one(1, 7, marker),
+            one(2, 7, within), // aborted
+            one(3, 8, within), // another producer's, committed
+            one(4, 7, 0),      // in no transaction
+            one(5, 7, within), // aborted
+            one(6, 7, marker),
+            one(7, 7, within), // committed
+            one(8, 9, within), // aborted, its marker not reached
+        ]
+        .concat();
+        // As it comes: a broker says them in no order.
+        let aborted = [(9, 8), (7, 2)].map(|(producer, first)| Aborted { producer, first });
+        let read = fetched(&set, aborted.to_vec()).expect("read");
+        let offsets: Vec<i64> = read.records.iter().map(|record| record.offset).collect();
+        assert_eq!(offsets, [0, 3, 4, 7]);
+        assert_eq!(read.next, 9, "read past what was left out");
+    }
+    #[test]
+    fn a_compressed_batch_is_read_and_one_that_is_not_what_it_says_is_refused() {
+        let mut batch = encode_batch(7, &[Entry::new(None, Some(b"squeezed"))]).expect("encoded");
+        let squeezed = snap::raw::Encoder::new()
+            .compress_vec(&batch[BATCH_HEADER..])
+            .expect("compressed");
+        batch.truncate(BATCH_HEADER);
+        batch.extend_from_slice(&squeezed);
+        let length = i32::try_from(batch.len() - 12).expect("short");
+        batch[8..12].copy_from_slice(&length.to_be_bytes());
+        let read = fetched(&attributed(batch.clone(), 2), Vec::new()).expect("read");
+        assert_eq!(read.records[0].value.as_deref(), Some(&b"squeezed"[..]));
+        assert_eq!((read.records[0].offset, read.next), (7, 8));
+        assert_matches!(
+            fetched(&attributed(batch, 1), Vec::new()),
+            Err(_),
+            "not gzip"
+        );
     }
 
     #[test]

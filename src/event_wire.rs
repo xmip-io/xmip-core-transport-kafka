@@ -62,7 +62,7 @@ impl Rules for KafkaEventRules {
 /// there, and how its connections are secured.
 #[derive(Clone, Debug)]
 pub struct Topic {
-    /// The broker, `host:port`, that leads the partition.
+    /// The broker asked which one leads the partition, `host:port`.
     pub broker: String,
     /// The topic's name.
     pub name: String,
@@ -167,6 +167,7 @@ impl Wire for EventWire {
                 &party,
                 || Client::secured(&topic.broker, &topic.client, self.timeout, &topic.security),
                 |client| {
+                    client.follow(&topic.name, topic.partition, self.timeout)?;
                     let entry = Entry::new(None, Some(&carried.body)).with_headers(&headers);
                     client
                         .produce_entry(&topic.name, topic.partition, entry)

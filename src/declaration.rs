@@ -1,9 +1,10 @@
 //! This technology's declaration: the transport guide's "The declaration",
 //! `module/core/capability/transport/doc/adding-a-transport.md`. What
-//! kafka's transport reads — the topic, the partition, the offset and the
-//! timeout, and the settings that secure a connection to a broker
-//! ([`SECURITY`]) — is said once here, for every technology that speaks
-//! Kafka on the wire and so has that transport for its own.
+//! kafka's transport reads — the topic, the partition, the offset, the group,
+//! whether a send is idempotent and the timeout, and the settings that secure
+//! a connection to a broker ([`SECURITY`]) — is said once here, for every
+//! technology that speaks Kafka on the wire and so has that transport for its
+//! own.
 
 use xcore::settings::{Applies, Fixed, Kind, Presence, Setting, Settings};
 
@@ -37,9 +38,34 @@ pub const OFFSET: Setting = Setting {
         maximum: i64::MAX,
     },
     presence: Presence::Optional,
-    meaning: "The offset a Receive Location starts fetching from; the partition's beginning \
-              when left out.",
+    meaning: "The offset a Receive Location starts fetching from; the oldest record the \
+              partition still keeps when left out.",
     applies: Applies::Receive,
+};
+
+/// The consumer group a Receive Location is a member of.
+pub const GROUP: Setting = Setting {
+    name: "group",
+    kind: Kind::Text,
+    presence: Presence::Optional,
+    meaning: "The consumer group to receive in: its coordinator gives the Location its share \
+              of the topic's partitions and keeps where the group stands in each, read from \
+              the oldest record kept where it stands nowhere yet; partition and offset are \
+              left out with it. The one partition is read, and Xmip keeps where, when left \
+              out.",
+    applies: Applies::Receive,
+};
+
+/// Whether a broker appends a record tried again once.
+pub const IDEMPOTENT: Setting = Setting {
+    name: "idempotent",
+    kind: Kind::Boolean,
+    presence: Presence::Default(Fixed::Boolean(true)),
+    meaning: "Produce so that the broker appends a record once, however often its send is \
+              tried again after a lost answer. A broker before Kafka 3.0 gives a producer \
+              its id only where the user has IDEMPOTENT_WRITE on the cluster; false produces \
+              without one.",
+    applies: Applies::Send,
 };
 
 /// How long a broker is waited on: the capability's `timeout`.
@@ -123,6 +149,8 @@ pub const SETTINGS: &Settings = &Settings {
         TOPIC,
         PARTITION,
         OFFSET,
+        GROUP,
+        IDEMPOTENT,
         TIMEOUT,
         TLS,
         TLS_NAME,

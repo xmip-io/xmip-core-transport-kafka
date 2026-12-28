@@ -8,8 +8,9 @@ use transport::Taken;
 use transport::error::Result;
 
 use super::{Event, Session};
+use crate::fetch::EARLIEST;
 use crate::records::{Entry, Record, decode_batches, encode_batch};
-use crate::wire::{Kafka, KafkaWrite};
+use crate::wire::{Kafka, KafkaWrite, OFFSET_OUT_OF_RANGE};
 
 impl Session {
     /// Metadata v1: this session is broker 0 and leads partition 0 of every
@@ -89,7 +90,7 @@ impl Session {
         Ok(first.map(Event::Produced))
     }
 
-    /// Fetch v4: the records from the offset on, in one batch — or, served
+    /// Fetch v10: the records from the offset on, in one batch — or, served
     /// [`Session::in_batches`], from the start of the batch that holds it.
     pub(super) fn answer_fetch(
         &self,
@@ -100,8 +101,9 @@ impl Session {
             reader.i32_be()?;
         }
         reader.i8()?;
+        reader.skip(8)?; // the fetch session, which none is kept of
         let topics = reader.count()?;
-        answer.i32_be(0).count(topics)?;
+        answer.i32_be(0).i16_be(0).i32_be(0).count(topics)?;
         let mut fetched = None;
         for _ in 0..topics {
             let topic = reader.nullable_string()?.unwrap_or_default();
@@ -109,15 +111,22 @@ impl Session {
             answer.nullable_string(Some(topic))?.count(partitions)?;
             for _ in 0..partitions {
                 let partition = reader.i32_be()?;
+                reader.i32_be()?; // the leader's epoch
                 let offset = reader.i64_be()?;
-                reader.i32_be()?;
+                reader.skip(12)?; // a replica's log start, the most asked
                 let log = self.logs.get(topic).and_then(|held| held.get(&partition));
                 let high = log.map_or(0, |l| i64::try_from(l.len()).unwrap_or(0));
-                let set = match log {
+                let beyond = offset < 0 || offset > high;
+                let set = match log.filter(|_| !beyond) {
                     Some(log) => self.served(log, offset)?,
                     None => Vec::new(),
                 };
-                answer.i32_be(partition).i16_be(0).i64_be(high).i64_be(high);
+                answer
+                    .i32_be(partition)
+                    .i16_be(if beyond { OFFSET_OUT_OF_RANGE } else { 0 })
+                    .i64_be(high)
+                    .i64_be(high)
+                    .i64_be(0); // the log's start
                 answer.count(0)?.nullable_bytes(Some(&set))?;
                 fetched = Some(Event::Fetched {
                     topic: topic.to_owned(),
@@ -126,6 +135,33 @@ impl Session {
             }
         }
         Ok(fetched)
+    }
+
+    /// `ListOffsets` v1: every log here begins at 0, and ends past its last
+    /// record.
+    pub(super) fn answer_offsets(
+        &self,
+        reader: &mut Cursor<'_>,
+        answer: &mut Vec<u8>,
+    ) -> Result<()> {
+        reader.i32_be()?; // the replica
+        let topics = reader.count()?;
+        answer.count(topics)?;
+        for _ in 0..topics {
+            let topic = reader.nullable_string()?.unwrap_or_default();
+            let partitions = reader.count()?;
+            answer.nullable_string(Some(topic))?.count(partitions)?;
+            for _ in 0..partitions {
+                let partition = reader.i32_be()?;
+                let offset = if reader.i64_be()? == EARLIEST {
+                    0
+                } else {
+                    i64::try_from(self.log(topic, partition).len()).unwrap_or(i64::MAX)
+                };
+                answer.i32_be(partition).i16_be(0).i64_be(-1).i64_be(offset);
+            }
+        }
+        Ok(())
     }
 
     /// The records of `log` from `offset` on, in one batch — or, served

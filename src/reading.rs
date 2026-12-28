@@ -9,7 +9,10 @@
 //! is handed up once per acknowledgement. Each record's acknowledgement
 //! moves the cursor from where the record before it ended to past the
 //! record, only where the cursor stands there ([`Contiguous`]), so a gap is
-//! crossed and the cursor never passes a record not acknowledged. A failed
+//! crossed and the cursor never passes a record not acknowledged. What holds
+//! no record to hand up — a transaction's marker, an aborted one's records,
+//! a batch compaction emptied — is
+//! crossed with the record before it, or alone. A failed
 //! record, or one dropped untold, moves the mark back to where it began, so
 //! it and every record after it are fetched again: at least once, never a
 //! skip. The cursor lives in memory: a Location that starts again reads
@@ -24,7 +27,7 @@ use transport::error::{Result, protocol_error};
 use transport::{Acknowledgement, Arrived, Headers, Verdict};
 use xcore::lock::Locked;
 
-use crate::records::Record;
+use crate::records::Fetched;
 
 /// The cursor and the mark of one partition; a clone shares both.
 #[derive(Clone, Debug)]
@@ -67,7 +70,8 @@ impl Reading {
     /// What a fetch from `from` returned, handed up: no record below `from`
     /// or below one already handed, at most `most`, each with its origin
     /// `{origin}?offset=N` and its acknowledgement. The mark moves past the
-    /// last one handed, where it still stands at `from`.
+    /// last one handed, and past what follows it holding no record, where it
+    /// still stands at `from`.
     ///
     /// # Errors
     /// A record at the last offset an `INT64` holds: nothing is read past
@@ -75,16 +79,16 @@ impl Reading {
     pub fn hand_up(
         &self,
         from: i64,
-        records: Vec<Record>,
+        fetched: Fetched,
         most: usize,
         origin: &str,
     ) -> Result<Vec<Arrived>> {
         let mut before = from;
-        let mut arrived = Vec::with_capacity(records.len().min(most));
-        for record in records {
-            if arrived.len() == most {
-                break;
-            }
+        let mut arrived = Vec::with_capacity(fetched.records.len().min(most));
+        let mut records = fetched.records.into_iter().peekable();
+        while arrived.len() < most
+            && let Some(record) = records.next()
+        {
             let offset = record.offset;
             if offset < before {
                 continue;
@@ -94,6 +98,10 @@ impl Reading {
                     "a record at offset {offset}, the last an INT64 holds: nothing is read past it"
                 ))
             })?;
+            let after = match records.peek() {
+                Some(_) => after,
+                None => after.max(fetched.next),
+            };
             arrived.push(
                 Arrived::whole(
                     format!("{origin}?offset={offset}"),
@@ -107,12 +115,30 @@ impl Reading {
             );
             before = after;
         }
+        if arrived.is_empty()
+            && records.peek().is_none()
+            && fetched.next > from
+            && self.cursor.advance(&from, fetched.next)
+        {
+            before = fetched.next;
+        }
         let mut mark = self.mark.locked();
         if *mark == from {
             *mark = before;
         }
         drop(mark);
         Ok(arrived)
+    }
+
+    /// Cross what the partition no longer holds, from `from` to `to`: only
+    /// where every record handed up before it is acknowledged, and say
+    /// whether it was crossed.
+    pub(crate) fn skip(&self, from: i64, to: i64) -> bool {
+        let crossed = self.cursor.advance(&from, to);
+        if crossed {
+            *self.mark.locked() = to;
+        }
+        crossed
     }
 
     /// The acknowledgement of the record from `before` to `after`: told, it
@@ -147,10 +173,11 @@ impl Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::records::Record;
     use transport::Refusal;
 
-    fn log(offsets: &[i64]) -> Vec<Record> {
-        offsets
+    fn log(offsets: &[i64]) -> Fetched {
+        let records = offsets
             .iter()
             .map(|&offset| Record {
                 offset,
@@ -158,7 +185,8 @@ mod tests {
                 value: Some(offset.to_string().into_bytes()),
                 headers: Vec::new(),
             })
-            .collect()
+            .collect();
+        Fetched { records, next: 0 }
     }
 
     fn offsets(arrived: &[Arrived]) -> Vec<String> {
@@ -248,6 +276,32 @@ mod tests {
             .refused(Refusal::Unacceptable)
             .expect("told");
         assert_eq!((reading.cursor(), reading.next()), (9, 9));
+    }
+
+    #[test]
+    fn what_holds_no_record_is_crossed_with_the_record_before_it_or_alone() {
+        let reading = Reading::new(0);
+        let past = |offsets: &[i64], next| Fetched {
+            next,
+            ..log(offsets)
+        };
+        let one = reading.hand_up(0, past(&[0], 2), 10, "o").expect("one");
+        let none = reading.hand_up(2, past(&[], 3), 10, "o").expect("none");
+        assert_eq!(none.len(), 0);
+        assert_eq!(
+            reading.next(),
+            2,
+            "not crossed while the record before is out"
+        );
+        for record in one {
+            record.taken().expect("taken");
+        }
+        assert_eq!(reading.cursor(), 2);
+        let none = reading.hand_up(2, past(&[], 3), 10, "o").expect("none");
+        assert_eq!(none.len(), 0);
+        assert_eq!((reading.cursor(), reading.next()), (3, 3));
+        let cut = reading.hand_up(3, past(&[3, 4], 9), 1, "o").expect("cut");
+        assert_eq!((cut.len(), reading.next()), (1, 4), "never past a record");
     }
 
     #[test]

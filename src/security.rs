@@ -153,11 +153,11 @@ impl Security {
         }
     }
 
-    /// What protects the connection, and the most iterations its broker may
+    /// What the connection to `broker` is told as, and the most iterations its broker may
     /// ask for, as a presenter is told them.
     #[must_use]
-    pub const fn channel(&self) -> Channel {
-        Channel::protected_if(self.tls).hashing_at_most(self.scram_iterations)
+    pub fn channel(&self, broker: &str) -> Channel {
+        transport::presenting::channel_to(broker, self.tls).hashing_at_most(self.scram_iterations)
     }
 
     /// The forms the Location's own secret goes out in: the mechanism its
@@ -242,6 +242,23 @@ impl Security {
         Ok(self)
     }
 
+    /// How another port of the same broker's, one that speaks no Kafka, is
+    /// connected to: in TLS where `tls` says, under the same trust and
+    /// name, presenting `presenting`'s certificate where it is asked for
+    /// one, and logging in by no SASL.
+    ///
+    /// # Errors
+    /// Where `tls` is asked for and this build links none.
+    pub fn beside(&self, tls: bool, presenting: Option<Presenting>) -> Result<Self> {
+        let beside = Self {
+            tls,
+            sasl: None,
+            presenting,
+            ..self.clone()
+        };
+        beside.checked()
+    }
+
     /// The identity `sasl` logs in with, from `presenting`, and its form:
     /// the first going out in that mechanism in SASL.
     pub(crate) fn identity_in<'a>(
@@ -264,7 +281,7 @@ impl Security {
     /// # Errors
     /// Where the certificate cannot be read or presented, or the handshake
     /// fails.
-    pub(crate) fn wrap(&self, host: &str, tcp: TcpStream) -> Result<Box<dyn Duplex>> {
+    pub fn wrap(&self, host: &str, tcp: TcpStream) -> Result<Box<dyn Duplex>> {
         if !self.tls {
             return Ok(Box::new(tcp));
         }

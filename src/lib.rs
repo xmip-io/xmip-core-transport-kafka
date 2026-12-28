@@ -25,8 +25,13 @@
 //! test stands up (ADR-0051); no Location accepts clients through it.
 //!
 //! What is here is the protocol as it stands since message format 2:
-//! Metadata v1 to find the leader, Produce v3 acknowledged by all in-sync
-//! replicas, Fetch v4, record batches with their CRC-32C.
+//! Metadata v1 to find each partition's leader, which every produce and
+//! fetch goes to; Produce v3 acknowledged by all in-sync replicas, stamped
+//! so that a broker appends a record tried again once ([`producing`]);
+//! Fetch v10; record batches with their CRC-32C, read as their producer
+//! compressed them ([`compression`]). A Receive Location reads one
+//! partition from an offset, or, naming a `group`, the partitions the
+//! group's coordinator gives it, from where the group stands ([`group`]).
 //!
 //! **Every connection is secured as its Location says** ([`security`]):
 //! in TLS, Xmip's own, presenting a Party's or Xmip's own certificate where
@@ -38,8 +43,7 @@
 //! and one handed an [`Admission`] logs its client in through the identity
 //! gates it asks ([`admission`]). The mechanisms are their modules', handed
 //! in by the build; Kafka frames their messages and links none (ADR-0068).
-//! Not spoken yet: GSSAPI, OAUTHBEARER and `AWS_MSK_IAM`; consumer groups,
-//! compression and idempotent producers.
+//! Not spoken yet: GSSAPI, OAUTHBEARER and `AWS_MSK_IAM`; transactions.
 //!
 //! The origin URI carries what the fetch knew: `kafka://broker/orders/0?offset=41`.
 //!
@@ -60,12 +64,26 @@
 pub mod admission;
 #[cfg(feature = "default")]
 pub mod client;
+#[cfg(feature = "default")]
+mod compression;
+#[cfg(feature = "default")]
+mod configured;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
 pub mod event_wire;
 #[cfg(feature = "default")]
+mod fetch;
+#[cfg(feature = "default")]
+mod group;
+#[cfg(feature = "default")]
 mod loopback;
+#[cfg(feature = "default")]
+pub mod metadata;
+#[cfg(feature = "default")]
+mod opening;
+#[cfg(feature = "default")]
+mod producing;
 #[cfg(feature = "default")]
 pub mod reading;
 #[cfg(feature = "default")]
@@ -75,6 +93,8 @@ pub mod sasl;
 #[cfg(feature = "default")]
 pub mod security;
 #[cfg(feature = "default")]
+mod sending;
+#[cfg(feature = "default")]
 pub mod session;
 #[cfg(feature = "default")]
 mod technology;
@@ -82,20 +102,28 @@ mod technology;
 pub mod wire;
 
 #[cfg(feature = "default")]
-use std::net::TcpListener;
-#[cfg(feature = "default")]
 use std::sync::Arc;
+#[cfg(feature = "default")]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
 pub use admission::Admission;
 #[cfg(feature = "default")]
-pub use client::{Client, TopicMetadata};
+pub use client::Client;
+#[cfg(feature = "default")]
+use fetch::Part;
+#[cfg(feature = "default")]
+use group::Group;
+#[cfg(feature = "default")]
+pub use metadata::TopicMetadata;
+#[cfg(feature = "default")]
+use producing::Doubts;
 #[cfg(feature = "default")]
 pub use reading::Reading;
 #[cfg(feature = "default")]
-pub use records::Record;
+pub use records::{Fetched, Record};
 #[cfg(feature = "default")]
 pub use security::Security;
 #[cfg(feature = "default")]
@@ -105,11 +133,9 @@ use technology::KAFKA;
 #[cfg(feature = "default")]
 pub use technology::{Naming, Technology};
 #[cfg(feature = "default")]
-use transport::error::{Result, fitting};
+use transport::error::Result;
 #[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Pool, Transport, destination, socket};
-#[cfg(feature = "default")]
-use xcore::settings::{Read, Settings};
+use transport::{Arrived, Directions, Pool, Transport};
 
 /// Kafka's transport, for kafka and for every technology that speaks Kafka
 /// on the wire ([`Technology`]).
@@ -126,6 +152,9 @@ pub struct KafkaTransport {
     /// The cursor a record's acknowledgement moves, and the mark of what
     /// was handed up, which the next receive reads from.
     reading: Reading,
+    /// Whether it reads on from an offset: one configured, restored or
+    /// fetched from. Until then it starts at the oldest its partition keeps.
+    placed: AtomicBool,
     timeout: Option<Duration>,
     /// The connections a send produces on, connected once per broker and
     /// kept.
@@ -135,12 +164,20 @@ pub struct KafkaTransport {
     fetchers: Pool<Client>,
     /// How every connection is secured, and the identity it presents.
     security: Arc<Security>,
+    /// The consumer group a receive reads as a member of, where one is
+    /// named: its partitions and where it stands in them.
+    group: Option<Group>,
+    /// Whether a send is stamped, so that a broker appends it once.
+    idempotent: bool,
+    /// The sends whose answer was lost, each under the stamp it goes again
+    /// with.
+    doubts: Doubts,
 }
 
 #[cfg(feature = "default")]
 impl KafkaTransport {
     /// Speak to the cluster at `bootstrap` about `topic`, partition 0,
-    /// reading from its beginning, in the clear.
+    /// reading from the oldest record it keeps, in the clear.
     #[must_use]
     pub fn new(bootstrap: impl Into<String>, topic: impl Into<String>) -> Self {
         Self::speaking_as(&KAFKA, bootstrap, topic)
@@ -161,38 +198,15 @@ impl KafkaTransport {
             partition: 0,
             client: "xmip".to_string(),
             reading: Reading::new(0),
+            placed: AtomicBool::new(false),
             timeout: None,
             producers: Pool::new(),
             fetchers: Pool::new(),
             security: Arc::new(Security::plain(technology.package)),
+            group: None,
+            idempotent: true,
+            doubts: Doubts::default(),
         }
-    }
-
-    /// Speaking as `technology`, at `address`, as a Location's `settings`
-    /// say: its topic, partition, offset and security, the settings kafka's
-    /// declaration says for every technology speaking Kafka. The one
-    /// reading of them, for kafka's [`Configured::configured`] and for every
-    /// technology whose transport this is.
-    ///
-    /// # Errors
-    /// Where the security settings cannot be met ([`Security::read`]), or
-    /// the partition is past what Kafka numbers.
-    pub fn configured_as(
-        technology: &'static Technology,
-        address: &str,
-        settings: &Read,
-    ) -> Result<Self> {
-        let security = Security::read(technology.package, settings)?;
-        let mut transport =
-            Self::speaking_as(technology, address, settings.text("topic")).secured_by(security);
-        if let Some(partition) = settings.optional_integer("partition") {
-            let partition = fitting(partition, "a partition past what Kafka numbers")?;
-            transport = transport.on_partition(partition);
-        }
-        if let Some(offset) = settings.optional_integer("offset") {
-            transport = transport.reading_from(offset);
-        }
-        Ok(transport)
     }
 
     /// Every connection secured as `security` says.
@@ -202,6 +216,12 @@ impl KafkaTransport {
         self
     }
 
+    /// How every connection is secured.
+    #[must_use]
+    pub fn security(&self) -> &Security {
+        &self.security
+    }
+
     /// This partition rather than 0.
     #[must_use]
     pub const fn on_partition(mut self, partition: i32) -> Self {
@@ -209,10 +229,41 @@ impl KafkaTransport {
         self
     }
 
-    /// Start reading from this offset rather than the beginning.
+    /// Start reading from this offset rather than the oldest kept.
     #[must_use]
     pub fn reading_from(self, offset: i64) -> Self {
+        self.place(offset);
+        self
+    }
+
+    /// Read on from `offset`.
+    fn place(&self, offset: i64) {
         self.reading.set(offset);
+        self.placed.store(true, Ordering::SeqCst);
+    }
+
+    /// What the partition's leader has past what was handed up, and the
+    /// offset asked for. A Location that stands nowhere yet and finds
+    /// nothing at the partition's beginning starts at the oldest kept.
+    fn fetched(&self, client: &mut Client) -> Result<(i64, Part)> {
+        let from = self.reading.next();
+        let part = client.fetch_one(&self.topic, self.partition, from)?;
+        if let Some(oldest) = part.oldest
+            && !self.placed.load(Ordering::SeqCst)
+        {
+            self.place(oldest);
+            let part = client.fetch_one(&self.topic, self.partition, oldest)?;
+            return Ok((oldest, part));
+        }
+        self.placed.store(true, Ordering::SeqCst);
+        Ok((from, part))
+    }
+
+    /// Receive as a member of the consumer group `group`: the partitions
+    /// its coordinator gives this member, each from where the group stands.
+    #[must_use]
+    pub fn in_group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(Group::named(group));
         self
     }
 
@@ -221,103 +272,6 @@ impl KafkaTransport {
     #[must_use]
     pub fn cursor(&self) -> i64 {
         self.reading.cursor()
-    }
-
-    /// Connect to the partition's leader, asking the bootstrap broker who
-    /// that is.
-    ///
-    /// # Errors
-    /// Where no broker could be reached or the topic has no leader.
-    pub fn connect(&self) -> Result<Client> {
-        let mut client =
-            Client::secured(&self.bootstrap, &self.client, self.timeout, &self.security)?;
-        client.follow(&self.topic, self.partition, self.timeout)?;
-        Ok(client)
-    }
-
-    /// Bind as the far end clients connect to, and report the address.
-    ///
-    /// # Errors
-    /// Where the address is taken, malformed, or not permitted.
-    pub fn bind(&self) -> Result<(TcpListener, String)> {
-        socket::bind_tcp(&self.bootstrap)
-    }
-
-    /// Accept one client on an already-bound listener.
-    ///
-    /// # Errors
-    /// Where the connection could not be accepted.
-    pub fn accept_one(&self, listener: &TcpListener) -> Result<Session> {
-        Session::accept(listener, self.timeout)
-    }
-
-    /// Where a target names the broker and topic itself, as its
-    /// technology's [`Naming`] reads it — `kafka://host:9092/orders` — or
-    /// is a topic alone on this transport's cluster, or empty and this
-    /// transport's topic (`transport::destination::on_server`).
-    fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str) {
-        let named = self.technology.naming.read(self.technology.schemes, target);
-        destination::on_server(target, named, (&self.bootstrap, &self.topic))
-    }
-
-    /// The one send: one record on the target's topic, under `key` where
-    /// there is one, on the connection kept for its broker.
-    fn produce(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
-        let (broker, topic) = self.resolve(target);
-        self.producers.exchange_once(
-            broker,
-            || Client::secured(broker, &self.client, self.timeout, &self.security),
-            |client| {
-                client.follow(topic, self.partition, self.timeout)?;
-                client
-                    .produce(topic, self.partition, key.map(str::as_bytes), bytes)
-                    .map(|_| ())
-            },
-        )
-    }
-}
-
-#[cfg(feature = "default")]
-impl Configured for KafkaTransport {
-    const SETTINGS: &'static Settings = declaration::SETTINGS;
-    const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
-
-    /// The topic setting: the address names only the broker.
-    fn own_target(_address: &str) -> &str {
-        destination::OWN
-    }
-
-    fn timeout_kept(&mut self) -> Option<&mut dyn transport::configured::TimeoutKept> {
-        Some(&mut self.timeout)
-    }
-
-    fn configured(address: &str, settings: &Read) -> Result<Self> {
-        Self::configured_as(&KAFKA, address, settings)
-    }
-
-    /// A Party's or Xmip's own certificate in TLS, and whatever a SASL
-    /// login presents, by the mechanism its `sasl` names.
-    const FRAMES: &'static [transport::Frame] =
-        &[transport::Frame::Certificate, transport::Frame::Sasl];
-
-    /// The Location's own secret, in the SASL mechanism its `sasl` names
-    /// (`Security::own`).
-    fn own(&self) -> Vec<transport::Form> {
-        self.security.own()
-    }
-
-    /// Kept for every connection, its secrets read as each connects
-    /// (`Security::presenting`).
-    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
-        let security = Arc::unwrap_or_clone(self.security).presenting(presenting)?;
-        self.security = Arc::new(security);
-        Ok(self)
-    }
-
-    /// A session's renewal counted on `clock`, its node's.
-    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
-        self.security = Arc::new(Arc::unwrap_or_clone(self.security).timed_by(clock));
-        self
     }
 }
 
@@ -331,7 +285,11 @@ impl Transport for KafkaTransport {
         Directions::BOTH
     }
 
+    /// None in a group: its coordinator keeps where it stands.
     fn checkpoint_scope(&self) -> Option<Vec<String>> {
+        if self.group.is_some() {
+            return None;
+        }
         Some(vec![
             self.technology.name.to_string(),
             self.bootstrap.clone(),
@@ -345,7 +303,7 @@ impl Transport for KafkaTransport {
             .ok()
             .filter(|v| *v >= 0)
             .ok_or_else(|| transport::TransportError::permanent("invalid Kafka position"))?;
-        self.reading.set(offset);
+        self.place(offset);
         Ok(())
     }
     fn arrivals(&self) -> transport::Arrivals {
@@ -366,31 +324,52 @@ impl Transport for KafkaTransport {
     /// same way, as a log has no place to reject a record into and a
     /// refused one is not read again; [`transport::Verdict::Failed`] leaves
     /// it, and the failed record and those after it are fetched again (at
-    /// least once, never a skip).
+    /// least once, never a skip). In a group, the same of every partition
+    /// this member is given ([`group`]). Records deleted before they were
+    /// received fail one receive, in words, and the next goes on from the
+    /// oldest kept (`fetch`).
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
-        let from = self.reading.next();
-        let records = self.fetchers.exchange(
+        if let Some(group) = &self.group {
+            return group.receive(&self.dialing(), most);
+        }
+        let mut fetched = self.fetchers.delivered(
             self.bootstrap.as_str(),
             || self.connect(),
-            |client| client.fetch(&self.topic, self.partition, from),
+            1,
+            |client| self.fetched(client).map(Some),
         )?;
+        let Some((from, part)) = fetched.pop() else {
+            return Ok(Vec::new());
+        };
         let origin = format!(
             "{}://{}/{}/{}",
             self.technology.name, self.bootstrap, self.topic, self.partition
         );
-        self.reading.hand_up(from, records, most, &origin)
+        part.handed_up((&self.reading, from), most, &origin)
+    }
+
+    /// A fetch the broker holds, and a group's join, which waits for every
+    /// other member's.
+    fn stop_waiting(&self) {
+        self.fetchers.stop_waiting();
+        if let Some(group) = &self.group {
+            group.stop_waiting();
+        }
     }
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("a record batch carries its CRC-32C over the whole of it")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("a fetch answers whole record batches")
+    }
+
     /// Produce on the connection kept for the broker, connected on the
     /// first send to it, acknowledged by all in-sync replicas.
-    /// The key is the record's key. A broker appends a record produced
-    /// again — an idempotent producer's deduplication holds within one
-    /// producer session only — so the key is what a consumer recognizes a
-    /// repeat by, and what a compacted topic keeps one record of.
+    /// The key is the record's key: what this transport tells a send tried
+    /// again by, and, where another node tries it, what a consumer
+    /// recognizes a repeat by and a compacted topic keeps one record of.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
         self.produce(target, bytes, outgoing.key())
@@ -401,6 +380,7 @@ impl Transport for KafkaTransport {
 mod tests {
     use super::*;
     use std::assert_matches;
+    use transport::Configured;
     use transport::Refusal;
     use transport::arrived::next_arrival;
     use transport::loopback::Loopback;
@@ -477,7 +457,7 @@ mod tests {
             let metadata = client.metadata("orders")?;
             let first = client.produce("orders", 0, Some(b"k"), b"first")?;
             let second = client.produce("orders", 0, None, b"second\r\n\0")?;
-            let fetched = client.fetch("orders", 0, 1)?;
+            let fetched = client.fetch("orders", 0, 1)?.records;
             Ok::<_, transport::TransportError>((metadata, first, second, fetched))
         });
         let mut session = far_end.accept_one(&listener).expect("accepting");
@@ -490,8 +470,13 @@ mod tests {
         assert_matches!(session.next_produce().expect("closed"), None);
         let (metadata, first, second, fetched) =
             producer.join().expect("thread").expect("producing");
-        assert_eq!(metadata.partitions, [0]);
-        assert!(metadata.leader.starts_with("127.0.0.1:"));
+        assert_eq!(metadata.leaders.len(), 1);
+        assert!(
+            metadata
+                .leader("orders", 0)
+                .expect("led")
+                .starts_with("127.0.0.1:")
+        );
         assert_eq!((first, second), (0, 1));
         assert_eq!(fetched.len(), 1);
         assert_eq!(fetched[0].offset, 1);

@@ -38,8 +38,8 @@ impl Security {
     /// # Errors
     /// Where neither the Location nor a Party names a secret, the secret
     /// cannot be read, or its presenter refuses it — PLAIN on a clear
-    /// channel among them.
-    pub(crate) fn login(&self, sasl: &str) -> Result<Box<dyn Exchange>> {
+    /// channel to another machine among them.
+    pub(crate) fn login(&self, broker: &str, sasl: &str) -> Result<Box<dyn Exchange>> {
         let presenting = self.presenting.as_ref().ok_or_else(|| {
             self.refused(format!(
                 "the Location logs in by {sasl}, and neither it nor a Party names a secret to \
@@ -47,7 +47,7 @@ impl Security {
             ))
         })?;
         let (held, form) = self.identity_in(presenting, sasl)?;
-        held.exchange(form, &self.user, &self.channel(), self.technology)
+        held.exchange(form, &self.user, &self.channel(broker), self.technology)
     }
 }
 
@@ -61,7 +61,7 @@ impl Client {
     /// or does not prove itself where the mechanism checks it does —
     /// SCRAM's signature; each in words.
     pub(crate) fn log_in(&mut self, sasl: &str) -> Result<()> {
-        let mut exchange = self.security.login(sasl)?;
+        let mut exchange = self.security.login(&self.destination, sasl)?;
         self.handshake(sasl)?;
         let (mut answered, mut lifetime) = (Vec::new(), 0);
         for _ in 0..=MOST_MESSAGES {

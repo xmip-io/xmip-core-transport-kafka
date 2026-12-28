@@ -27,6 +27,12 @@ net = { workspace = true, optional = true }
 tls = { workspace = true, optional = true }
 # The estate's encoding primitives: the byte cursor and writer, the varint and zig-zag, and CRC-32C.
 codec = { workspace = true, optional = true }
+# What a producer compressed a batch with, read back: gzip, Snappy, LZ4 and
+# zstd, each a codec the estate's lock already holds, and each in Rust.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode", "safe-encode", "frame"], optional = true }
+ruzstd = { version = "0.9", optional = true }
+snap = { version = "1", optional = true }
 # The event capability's wire (ADR-0065 clause 3): the Wire this crate
 # implements, the Carried it puts on a record and the Rules its Kafka
 # binding answers by — the two modes over them are written there, once,
@@ -41,7 +47,16 @@ xcore = { workspace = true }
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "dep:net", "dep:codec", "dep:event"]
+default = [
+    "declaration",
+    "dep:net",
+    "dep:codec",
+    "dep:event",
+    "dep:flate2",
+    "dep:lz4_flex",
+    "dep:ruzstd",
+    "dep:snap",
+]
 # The declaration alone.
 declaration = []
 # A Location's `tls = true`, SSL and SASL_SSL: Xmip's TLS to the broker, and

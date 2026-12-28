@@ -3,8 +3,9 @@
 //!
 //! Not a broker. One session answers one client from logs kept in memory:
 //! Metadata names itself the leader of every partition, Produce appends,
-//! Fetch reads on from an offset. Replication, retention, consumer groups
-//! and the rest of a cluster are a broker's.
+//! Fetch reads on from an offset, and a producer is given its id. Telling a
+//! record produced again, replication, retention, consumer groups and the
+//! rest of a cluster are a broker's.
 //!
 //! A session answers in TLS where it is accepted through the node's guard
 //! ([`Session::guarded`], the `tls` feature), what the handshake proved of
@@ -12,6 +13,7 @@
 //! client in by SASL where it is handed an [`Admission`], the gates it asks
 //! (`crate::admission`). What it answers from its logs is `log.rs`.
 
+mod beneath;
 mod log;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -26,12 +28,14 @@ use transport::Taken;
 use transport::error::{Result, TransportError, classify, protocol_error};
 use transport::socket;
 
+use self::beneath::{Beneath, beneath};
 use crate::admission::{Admission, unadmitted};
 use crate::records::Record;
 use crate::security::Duplex;
 use crate::wire::{
-    API_FETCH, API_METADATA, API_PRODUCE, API_SASL_AUTHENTICATE, API_SASL_HANDSHAKE, API_VERSIONS,
-    KafkaWrite, read_message, read_request, response,
+    API_FETCH, API_INIT_PRODUCER_ID, API_LIST_OFFSETS, API_METADATA, API_PRODUCE,
+    API_SASL_AUTHENTICATE, API_SASL_HANDSHAKE, API_VERSIONS, KafkaWrite, read_message,
+    read_request, response,
 };
 
 /// What the client did, as [`Session::next_event`] reports it.
@@ -292,6 +296,15 @@ impl Session {
                     self.answer_metadata(&mut reader, &mut answer)?;
                     None
                 }
+                API_INIT_PRODUCER_ID => {
+                    // One producer to a connection, and no error.
+                    answer.i32_be(0).i16_be(0).i64_be(1).i16_be(0);
+                    None
+                }
+                API_LIST_OFFSETS => {
+                    self.answer_offsets(&mut reader, &mut answer)?;
+                    None
+                }
                 API_PRODUCE => self.answer_produce(&mut reader, &mut answer)?,
                 API_FETCH => self.answer_fetch(&mut reader, &mut answer)?,
                 other => {
@@ -327,7 +340,13 @@ impl Session {
     /// `ApiVersions`: what this session serves, the login among it where
     /// it admits clients.
     fn answer_versions(&self, answer: &mut Vec<u8>) -> Result<()> {
-        let served = [(API_PRODUCE, 3), (API_FETCH, 4), (API_METADATA, 1)];
+        let served = [
+            (API_PRODUCE, 3),
+            (API_FETCH, 10),
+            (API_LIST_OFFSETS, 1),
+            (API_METADATA, 1),
+            (API_INIT_PRODUCER_ID, 0),
+        ];
         let sasl = [(API_SASL_HANDSHAKE, 1), (API_SASL_AUTHENTICATE, 1)];
         let login: &[(i16, i16)] = if self.admission.is_some() { &sasl } else { &[] };
         let listed = served.iter().chain(login);
@@ -361,32 +380,4 @@ impl Session {
             admission.authenticate(reader, answer)
         }
     }
-}
-
-/// What lies beneath a session's connection: the socket it closes, the
-/// client's address and its own.
-struct Beneath {
-    socket: TcpStream,
-    peer: SocketAddr,
-    local: String,
-}
-
-/// What lies beneath `stream`, a connection accepted from `peer`.
-///
-/// # Errors
-/// Where the socket could not be cloned or its address read: a client that
-/// already hung up.
-fn beneath(stream: &TcpStream, peer: SocketAddr) -> Result<Beneath> {
-    let socket = stream
-        .try_clone()
-        .map_err(|e| classify("cloning the connection", &e))?;
-    let local = stream
-        .local_addr()
-        .map_err(|e| classify("reading the local address", &e))?
-        .to_string();
-    Ok(Beneath {
-        socket,
-        peer,
-        local,
-    })
 }

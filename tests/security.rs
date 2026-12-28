@@ -226,25 +226,20 @@ fn a_session_is_logged_in_again_before_its_lifetime_ends_and_closed_once_it_has(
 }
 
 #[test]
-fn plain_is_refused_in_the_clear_by_its_presenter_as_the_login_is_made() {
+fn plain_goes_out_in_the_clear_to_this_machine_alone() {
+    let remote = logging_in("PLAIN", "pencil").channel("broker.example:9092");
+    assert!(
+        !remote.keeps_a_secret(),
+        "another machine is told no secret"
+    );
     let (listener, address) = bound();
     thread::scope(|scope| {
         let client = scope.spawn(|| produced(&address, logging_in("PLAIN", "pencil"), b"x"));
         let mut session = admitting(&listener);
-        assert_matches!(
-            session.next_produce(),
-            Ok(None) | Err(_),
-            "nothing produced"
-        );
-        assert_eq!(session.logged_in(), None);
-        let refused = client
-            .join()
-            .expect("the client")
-            .expect_err("in the clear");
-        assert!(
-            refused.message.contains("on a channel TLS protects alone"),
-            "the channel is the Location's, told to the presenter: {refused}"
-        );
+        let record = session.next_produce().expect("produced").expect("one");
+        assert_eq!(record.bytes, b"x");
+        assert_eq!(session.logged_in(), Some((USER, "PLAIN")));
+        client.join().expect("the client").expect("logged in");
     });
 }
 
@@ -290,7 +285,7 @@ fn what_cannot_be_presented_is_refused_as_the_node_starts() {
         .expect_err("for no user");
     assert!(own.message.contains("\"user\""), "{own}");
 
-    let most = |security: &Security| security.channel().most_iterations();
+    let most = |security: &Security| security.channel("broker:9092").most_iterations();
     assert_eq!(most(&Security::plain(TECHNOLOGY)), 1_000_000);
     let raised = [
         given("topic", "orders"),

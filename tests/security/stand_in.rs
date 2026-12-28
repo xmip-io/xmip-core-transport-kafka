@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use authenticate::AuthenticateError;
-use authenticate::present::{Identity, Presenter, clear_refused};
+use authenticate::present::{Identity, Presenter, kept_secret};
 use transport::admit::{Admit, Admitting, Answer, Opening};
 use transport::secured::Kept;
 use transport::{Channel, Exchange, Form, Frame, Presenting, Said, Step};
@@ -50,8 +50,8 @@ impl Presenter for Saying {
         form: Form,
         channel: &Channel,
     ) -> Result<Box<dyn Exchange>, AuthenticateError> {
-        if form.name == "PLAIN" && !channel.is_protected() {
-            return Err(clear_refused(&self.mechanism(), form, "RFC 4616 section 5"));
+        if form.name == "PLAIN" {
+            kept_secret(&self.mechanism(), form, *channel, "RFC 4616 section 5")?;
         }
         let password = identity.held(SecretKind::Password, "stand-in")?;
         Ok(Box::new(Proving {

@@ -15,21 +15,59 @@ use transport::error::{Result, fitting, protocol_error};
 
 pub const API_PRODUCE: i16 = 0;
 pub const API_FETCH: i16 = 1;
+/// `ListOffsets`: where a partition begins now.
+pub const API_LIST_OFFSETS: i16 = 2;
 pub const API_METADATA: i16 = 3;
+pub const API_OFFSET_COMMIT: i16 = 8;
+pub const API_OFFSET_FETCH: i16 = 9;
+/// `FindCoordinator`: the broker that keeps a consumer group.
+pub const API_FIND_COORDINATOR: i16 = 10;
+pub const API_JOIN_GROUP: i16 = 11;
+pub const API_HEARTBEAT: i16 = 12;
+pub const API_LEAVE_GROUP: i16 = 13;
+pub const API_SYNC_GROUP: i16 = 14;
 /// `SaslHandshake` (KIP-43): the mechanism a client asks for, and those the
 /// broker offers.
 pub const API_SASL_HANDSHAKE: i16 = 17;
 pub const API_VERSIONS: i16 = 18;
+/// `InitProducerId` (KIP-98): the producer id an idempotent producer stamps
+/// its batches with.
+pub const API_INIT_PRODUCER_ID: i16 = 22;
 /// `SaslAuthenticate` (KIP-152): one SASL message each way, and from v1 the
 /// session's lifetime (KIP-368).
 pub const API_SASL_AUTHENTICATE: i16 = 36;
 
+/// The partition holds nothing at the offset asked for: deleted since, or
+/// not there yet.
+pub const OFFSET_OUT_OF_RANGE: i16 = 1;
+/// The group's coordinator is another broker now.
+pub const NOT_COORDINATOR: i16 = 16;
+/// The member's generation of its group is over.
+pub const ILLEGAL_GENERATION: i16 = 22;
+/// The group knows no such member: it was away longer than its session.
+pub const UNKNOWN_MEMBER_ID: i16 = 25;
+/// The group's members are joining again.
+pub const REBALANCE_IN_PROGRESS: i16 = 27;
+/// The user may not do this on the cluster.
+pub const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
 /// The broker does not offer the mechanism asked for.
 pub const UNSUPPORTED_SASL_MECHANISM: i16 = 33;
 /// A SASL request out of its place: before a handshake, or after it ended.
 pub const ILLEGAL_SASL_STATE: i16 = 34;
 /// The broker refused the client's proof.
 pub const SASL_AUTHENTICATION_FAILED: i16 = 58;
+
+/// The batch does not follow the last one the broker has of its producer.
+pub const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
+/// The broker has the batch already.
+pub const DUPLICATE_SEQUENCE_NUMBER: i16 = 46;
+/// The producer id is another's now.
+pub const INVALID_PRODUCER_EPOCH: i16 = 47;
+/// The broker keeps nothing of the producer id any more.
+pub const UNKNOWN_PRODUCER_ID: i16 = 59;
+
+/// The name a member joins its group by is given it first (KIP-394).
+pub const MEMBER_ID_REQUIRED: i16 = 79;
 
 /// The most one message may be.
 pub const MAX_MESSAGE: usize = 100 * 1024 * 1024;
@@ -76,6 +114,30 @@ impl<'a> Kafka<'a> for Cursor<'a> {
     fn count(&mut self) -> Result<usize> {
         Ok(usize::try_from(self.i32_be()?).unwrap_or(0))
     }
+}
+
+/// An answer's topics, each with its partitions, `read` of every partition;
+/// one of another topic than the one asked of is refused.
+///
+/// # Errors
+/// Past the end, another topic, or as `read`.
+pub(crate) fn each(
+    answer: &mut Cursor<'_>,
+    topic: &str,
+    mut read: impl FnMut(&mut Cursor<'_>) -> Result<()>,
+) -> Result<()> {
+    for _ in 0..answer.count()? {
+        let named = answer.nullable_string()?.unwrap_or_default();
+        if named != topic {
+            return Err(protocol_error(format!(
+                "the broker answered of {named}, and was asked of {topic}"
+            )));
+        }
+        for _ in 0..answer.count()? {
+            read(answer)?;
+        }
+    }
+    Ok(())
 }
 
 /// `bytes` over what `out` holds from `at` on: a length or a checksum
