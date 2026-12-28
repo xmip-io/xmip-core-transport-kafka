@@ -19,7 +19,7 @@ use transport::admit::Admit;
 use transport::secured::Kept;
 use transport::{Configured, Form, Frame, Transport};
 use xcore::clock::Stepped;
-use xcore::settings::{Applies, given};
+use xcore::settings::{Applies, Given, given};
 use xcore::{Clock, PartyId, SecretKind};
 use xmip_core_transport_kafka::event_wire::{EventWire, Topic};
 use xmip_core_transport_kafka::{
@@ -289,6 +289,18 @@ fn what_cannot_be_presented_is_refused_as_the_node_starts() {
         .and_then(|security| security.presenting(stand_in::own(&held, SECRET, SCRAM_512)))
         .expect_err("for no user");
     assert!(own.message.contains("\"user\""), "{own}");
+
+    let most = |security: &Security| security.channel().most_iterations();
+    assert_eq!(most(&Security::plain(TECHNOLOGY)), 1_000_000);
+    let raised = [
+        given("topic", "orders"),
+        ("scram_iterations".to_string(), Given::Integer(2_000_000)),
+    ];
+    let read = KafkaTransport::SETTINGS
+        .read(Applies::Send, &raised)
+        .expect("a ceiling a Location may raise");
+    let raised = Security::read(TECHNOLOGY, &read).expect("the security should read");
+    assert_eq!(most(&raised), 2_000_000);
 
     let logging_in = |sasl: &str| [given("topic", "orders"), given("sasl", sasl)];
     for sasl in declaration::SASL_MECHANISMS {

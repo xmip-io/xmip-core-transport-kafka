@@ -96,16 +96,40 @@ pub const USER: Setting = Setting {
     applies: Applies::Both,
 };
 
+/// The most iterations a broker may ask a password to be hashed with, from
+/// RFC 7677's least.
+pub const SCRAM_ITERATIONS: Setting = Setting {
+    name: "scram_iterations",
+    kind: Kind::Integer {
+        minimum: 4096,
+        maximum: u32::MAX as i64,
+    },
+    presence: Presence::Default(Fixed::Integer(transport::Channel::MOST_ITERATIONS as i64)),
+    meaning: "The most iterations a broker may ask the password to be hashed with in a SCRAM \
+              login: a broker that asks for more is refused.",
+    applies: Applies::Both,
+};
+
 /// What secures a connection to a broker, in the order a Location's
 /// settings list it: every technology speaking Kafka declares these, read by
 /// one reading (`crate::security::Security::read`).
-pub const SECURITY: [Setting; 4] = [TLS, TLS_NAME, SASL, USER];
+pub const SECURITY: [Setting; 5] = [TLS, TLS_NAME, SASL, USER, SCRAM_ITERATIONS];
 
 /// Every setting a Location takes beyond its address, the bootstrap
 /// broker, `host:9092`, both sides ask first.
 pub const SETTINGS: &Settings = &Settings {
     technology: env!("CARGO_PKG_NAME"),
-    settings: &[TOPIC, PARTITION, OFFSET, TIMEOUT, TLS, TLS_NAME, SASL, USER],
+    settings: &[
+        TOPIC,
+        PARTITION,
+        OFFSET,
+        TIMEOUT,
+        TLS,
+        TLS_NAME,
+        SASL,
+        USER,
+        SCRAM_ITERATIONS,
+    ],
 };
 
 /// This technology's schemes, as [`transport::Configured::SCHEMES`] defines

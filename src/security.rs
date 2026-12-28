@@ -56,6 +56,9 @@ pub struct Security {
     /// The `user` setting: the user a password logs in as, where the
     /// identity handed names none.
     pub(crate) user: String,
+    /// The `scram_iterations` setting: the most a broker may ask a
+    /// password to be hashed with.
+    pub(crate) scram_iterations: u32,
     pub(crate) presenting: Option<Presenting>,
     pub(crate) clock: Arc<dyn Clock>,
 }
@@ -83,6 +86,7 @@ impl Security {
             trust: tls::ClientSettings::native(),
             sasl: None,
             user: String::new(),
+            scram_iterations: Channel::MOST_ITERATIONS,
             presenting: None,
             clock: Arc::new(SystemClock),
         }
@@ -106,6 +110,10 @@ impl Security {
             .optional_text("user")
             .unwrap_or_default()
             .to_string();
+        security.scram_iterations = settings
+            .optional_integer("scram_iterations")
+            .and_then(|most| u32::try_from(most).ok())
+            .unwrap_or(Channel::MOST_ITERATIONS);
         security.checked()
     }
 
@@ -145,10 +153,11 @@ impl Security {
         }
     }
 
-    /// What protects the connection, as a presenter is told it.
+    /// What protects the connection, and the most iterations its broker may
+    /// ask for, as a presenter is told them.
     #[must_use]
     pub const fn channel(&self) -> Channel {
-        Channel::protected_if(self.tls)
+        Channel::protected_if(self.tls).hashing_at_most(self.scram_iterations)
     }
 
     /// The forms the Location's own secret goes out in: the mechanism its

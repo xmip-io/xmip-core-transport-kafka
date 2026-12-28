@@ -103,8 +103,9 @@ beyond the plain wake's.
 | `tls_name` | both | optional | the name a broker's certificate must carry |
 | `sasl` | both | optional | the SASL mechanism: PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512 |
 | `user` | both | optional | the user PLAIN and SCRAM log in as |
+| `scram_iterations` | both | 1000000 | the most iterations a broker may ask a SCRAM password to be hashed with |
 
-What the transport reads is said once for every technology speaking Kafka on the wire — `declaration::TOPIC`, `PARTITION`, `OFFSET` and `TIMEOUT`, and the four that secure a connection, `declaration::SECURITY` — and the redpanda technology's declaration takes them from here.
+What the transport reads is said once for every technology speaking Kafka on the wire — `declaration::TOPIC`, `PARTITION`, `OFFSET` and `TIMEOUT`, and the five that secure a connection, `declaration::SECURITY` — and the redpanda technology's declaration takes them from here.
 
 ## Not built yet
 
