@@ -28,7 +28,7 @@ use fixture::{TIMEOUT, allowing, audit_at, far_end, published, subscribed, wire}
 #[test]
 fn the_kafka_binary_example_reads() {
     let carried = Carried {
-        content_type: Some("application/avro".to_string()),
+        content_type: Some(codec::mime::AVRO.to_string()),
         headers: [
             ("ce_specversion", "1.0"),
             ("ce_type", "com.example.someevent"),

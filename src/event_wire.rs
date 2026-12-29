@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn a_carried_event_is_its_record_and_its_record_is_the_carried_event() {
         let carried = Carried {
-            content_type: Some("application/json".to_string()),
+            content_type: Some(codec::mime::JSON.to_string()),
             headers: vec![
                 ("ce_specversion".to_string(), "1.0".to_string()),
                 ("ce_id".to_string(), "a b%".to_string()),
