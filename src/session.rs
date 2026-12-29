@@ -374,7 +374,7 @@ impl Session {
             )));
         };
         if api_key == API_SASL_HANDSHAKE {
-            admission.handshake(reader, answer, self.channel)?;
+            admission.handshake(reader, answer, self.channel.clone())?;
             Ok(None)
         } else {
             admission.authenticate(reader, answer)

@@ -51,7 +51,7 @@ impl Presenter for Saying {
         channel: &Channel,
     ) -> Result<Box<dyn Exchange>, AuthenticateError> {
         if form.name == "PLAIN" {
-            kept_secret(&self.mechanism(), form, *channel, "RFC 4616 section 5")?;
+            kept_secret(&self.mechanism(), form, channel, "RFC 4616 section 5")?;
         }
         let password = identity.held(SecretKind::Password, "stand-in")?;
         Ok(Box::new(Proving {
