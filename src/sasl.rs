@@ -5,7 +5,7 @@
 //! lifetime ends, so the broker never closes it under a producer.
 //!
 //! What each message says is the mechanism's, in its module
-//! (`authenticate::present`; ADR-0068): Kafka frames the presenter's
+//! (`identity::authenticate::present`; ADR-0068): Kafka frames the presenter's
 //! exchange, each step answering the broker's last word, and computes
 //! nothing of it. What the login presents, the identity's secret, is
 //! read at each login and kept no longer ([`Security::login`]).

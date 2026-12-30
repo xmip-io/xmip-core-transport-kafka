@@ -2,7 +2,7 @@
 //! by SASL — PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 — and connects in Xmip's
 //! TLS with a Party's certificate, and the far end answers in TLS through
 //! the node's guard and logs its client in through the gates it is handed
-//! (`authenticate::admit::Admit`). What each mechanism says is a stand-in's
+//! (`identity::authenticate::admit::Admit`). What each mechanism says is a stand-in's
 //! here (`security/stand_in.rs`): these tests prove Kafka's framing, never
 //! a mechanism's messages. Every refusal is said in words.
 

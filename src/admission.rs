@@ -6,7 +6,7 @@
 //! **The far end asks; it never answers for itself.** Whether a client
 //! proved who it is, and may connect, is the identity gates' (ADR-0019
 //! clause 2): a [`Session`](crate::Session) admitting clients is handed an
-//! `authenticate::admit::Admit` and steps each exchange through it, as every
+//! `identity::authenticate::admit::Admit` and steps each exchange through it, as every
 //! far end in the estate that logs a client in does, opening each on the
 //! channel the session answers over. The mechanisms' messages are their
 //! modules', both sides in one, so the two cannot disagree; Kafka frames

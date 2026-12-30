@@ -80,7 +80,7 @@ configure = { workspace = true, features = ["test-support"] }
 # The policy the forwarding tests hand their hub, allowing their Party:
 # the authorize capability's party technology. Being in the process admits
 # nobody.
-authorize-party = { workspace = true }
+identity-party = { workspace = true, default-features = false, features = ["authorize"] }
 # The loopback payloads and the latency spread the tests drive, from the
 # capability's test support and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
@@ -110,7 +110,7 @@ tls = { workspace = true, features = ["test-support"] }
 # The presenting traits the login tests' stand-in mechanism implements
 # (`tests/security/stand_in.rs`): the capability's, never a mechanism's
 # module, which a technology's tests do not link (ADR-0068).
-authenticate = { workspace = true }
+identity = { workspace = true }
 
 [lints]
 workspace = true

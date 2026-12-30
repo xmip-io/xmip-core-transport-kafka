@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use authenticate::AuthenticateError;
-use authenticate::present::{Identity, Presenter, kept_secret};
+use identity::authenticate::AuthenticateError;
+use identity::authenticate::present::{Identity, Presenter, kept_secret};
 use transport::admit::{Admit, Admitting, Answer, Opening};
 use transport::secured::Kept;
 use transport::{Channel, Exchange, Form, Frame, Presenting, Said, Step};
