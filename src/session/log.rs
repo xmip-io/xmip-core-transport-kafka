@@ -26,10 +26,10 @@ impl Session {
         for _ in 0..reader.count()? {
             topics.push(reader.nullable_string()?.unwrap_or_default());
         }
-        let (host, port) = self.local.rsplit_once(':').unwrap_or((&self.local, "0"));
+        let (host, port) = net::authority::parse(&self.local).unwrap_or((&self.local, None));
         answer.count(1)?.i32_be(0).nullable_string(Some(host))?;
         answer
-            .i32_be(port.parse().unwrap_or(0))
+            .i32_be(port.map_or(0, i32::from))
             .nullable_string(None)?
             .i32_be(0);
         answer.count(topics.len())?;
